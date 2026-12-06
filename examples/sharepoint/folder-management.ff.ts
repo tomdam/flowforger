@@ -12,34 +12,33 @@ class SharePoint_Folder_Management_Workflow {
     // In a production flow, prefer a flow parameter bound to an environment
     // variable (ctx.parameters("...")), or values passed in via the trigger payload.
     let siteUrl = "https://contoso.sharepoint.com/sites/MySite";
-    let folderPath = "/sites/MySite/Shared Documents";
-    let projectsFolderPath = "/sites/MySite/Shared Documents/Projects";
-    let archiveFolderPath = "/sites/MySite/Shared Documents/Archive/Projects";
+    let projectsFolderPath = "/Shared Documents/Projects";
+    let archiveFolderPath = "/Shared Documents/Archive";
 
+    // The cloud's "List root folder" takes the site only and lists its root.
     await ctx.connectors.sharepoint.ListRootFolder("ListRootFolderContents", {
-      dataset: ctx.variables("siteUrl"),
-      folderPath: ctx.variables("folderPath")
+      dataset: ctx.variables("siteUrl")
     });
     await ctx.connectors.sharepoint.GetFolderMetadataByPath("GetFolderMetadataByPath", {
       dataset: ctx.variables("siteUrl"),
       path: ctx.variables("projectsFolderPath")
     });
+    // A folder is addressed by its identifier: the metadata's Id
     await ctx.connectors.sharepoint.ListFolder("ListProjectsFolder", {
       dataset: ctx.variables("siteUrl"),
-      folderId: ctx.outputs('GetFolderMetadataByPath')?.['UniqueId']
+      id: ctx.body('GetFolderMetadataByPath')?.['Id']
     });
-    await ctx.connectors.sharepoint.CopyFolder("CopyFolderToArchive", {
+    await ctx.connectors.sharepoint.CopyFolderAsync("CopyFolderToArchive", {
       dataset: ctx.variables("siteUrl"),
-      folderId: ctx.outputs('GetFolderMetadataByPath')?.['UniqueId'],
-      destSiteUrl: ctx.variables("siteUrl"),
-      destFolderPath: ctx.variables("archiveFolderPath")
+      'parameters/sourceFolderId': ctx.body('GetFolderMetadataByPath')?.['Id'],
+      'parameters/destinationDataset': ctx.variables("siteUrl"),
+      'parameters/destinationFolderPath': ctx.variables("archiveFolderPath"),
+      'parameters/nameConflictBehavior': 2 // 0 = fail, 1 = replace, 2 = rename
     });
     await ctx.compose("Summary", {
       message: "Folder management completed",
-      rootFileCount: ctx.outputs('ListRootFolderContents')?.['files'].length,
-      rootFolderCount: ctx.outputs('ListRootFolderContents')?.['folders'].length,
-      projectsFileCount: ctx.outputs('ListProjectsFolder')?.['files'].length,
-      projectsFolderCount: ctx.outputs('ListProjectsFolder')?.['folders'].length,
+      rootEntryCount: ctx.length(ctx.body('ListRootFolderContents')),
+      projectsEntryCount: ctx.length(ctx.body('ListProjectsFolder')),
       archived: true
     });
   }

@@ -4,6 +4,12 @@
  * Executes 4 operations as a single atomic changeset: create an account,
  * create a contact linked to it via $1 reference, update the account, and
  * delete a contact. All-or-nothing transactional semantics.
+ *
+ * RUNS LOCALLY ONLY. The `requests` list is the local connector's own form: it sends
+ * one OData $batch changeset. In the cloud, "Perform a changeset request" is a block, not a
+ * parameter list: an action of type `Changeset` (kind `ODataOpenApiConnection`) that holds
+ * the Dataverse actions (measured: conformance/save-rules/changeset-probe.mjs). FlowForger
+ * has no such block yet, so Power Automate refuses this flow on save as written.
  */
 
 @Flow('dv-batch-operations')

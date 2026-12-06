@@ -30,6 +30,17 @@ export {
   getConnectorNamesWithTriggers,
 } from './trigger-catalog.js';
 
+// Re-export the cloud operation parameter catalog
+export {
+  type CloudOperationMetadata,
+  type UndefinedCloudParameter,
+  getCloudOperations,
+  getCloudOperation,
+  cloudParameterNames,
+  findUndefinedCloudParameters,
+  undefinedCloudParameterMessage,
+} from './cloud-operations.js';
+
 /**
  * Logging context interface - matches the RunContext.log signature
  */

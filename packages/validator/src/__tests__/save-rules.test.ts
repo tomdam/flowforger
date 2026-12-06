@@ -19,6 +19,8 @@ interface Case {
   trigger?: Record<string, unknown>;
   parameters?: Record<string, unknown>;
   connectionReferences?: Record<string, unknown>;
+  /** The flow-level definition.description. */
+  description?: string;
 }
 
 const MANUAL = { manual: { type: 'Request', kind: 'Button', inputs: { schema: { type: 'object', properties: {}, required: [] } } } };
@@ -30,6 +32,7 @@ function logicApps(c: Case) {
       definition: {
         $schema: 'https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#',
         contentVersion: '1.0.0.0',
+        ...(c.description !== undefined ? { description: c.description } : {}),
         parameters: {
           $connections: { type: 'Object', defaultValue: {} },
           $authentication: { type: 'SecureObject', defaultValue: {} },
@@ -42,7 +45,7 @@ function logicApps(c: Case) {
   };
 }
 
-for (const set of ['placement', 'structure', 'expressions', 'conditions', 'descriptions']) {
+for (const set of ['placement', 'structure', 'expressions', 'conditions', 'descriptions', 'connector-params', 'skill-sharepoint']) {
   // A set whose verdicts have not been recorded yet (no <set>.cloud.json) is skipped, not failed:
   // record them with `node conformance/harness/save-rules.mjs <set>`.
   const measured = present && existsSync(new URL(`${set}.cloud.json`, saveRules));

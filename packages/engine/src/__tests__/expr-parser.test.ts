@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseExpression, tryParseExpression, parseTemplate, parseTemplateStrict } from '@flowforger/expressions';
+import { parseExpression, tryParseExpression, parseTemplate, parseTemplateStrict, strayAtSigns } from '@flowforger/expressions';
 import type { ExprNode } from '@flowforger/expressions';
 
 const call = (e: string) => parseExpression(e) as Extract<ExprNode, { kind: 'call' }>;
@@ -143,5 +143,76 @@ describe('parseTemplateStrict', () => {
   });
   it('returns null when any segment fails to parse', () => {
     assert.equal(parseTemplateStrict(`a @{***} b`), null);
+  });
+});
+
+// '@@{' is an escaped '@{': the cloud saves 'x @@{ y' and 'x @@{not an expression} y'
+// (conformance/save-rules/expressions.mjs, at-escaped-template*), and "a@@{b}" is the text "a@{b}"
+// (conformance/flows/expressions.ff.ts). The scanner keeps it as written, in the text part.
+describe("parseTemplate: '@@{' is text", () => {
+  it('an escaped segment is not an expression, whatever follows it', () => {
+    assert.deepEqual(parseTemplate(`x @@{concat('a')} y`), [{ kind: 'text', text: `x @@{concat('a')} y` }]);
+    assert.deepEqual(parseTemplateStrict('x @@{ y'), [{ kind: 'text', text: 'x @@{ y' }]);
+    assert.deepEqual(parseTemplateStrict('x @@{not an expression} y'), [{ kind: 'text', text: 'x @@{not an expression} y' }]);
+  });
+  it('a real segment next to an escaped one is still parsed', () => {
+    const parts = parseTemplate(`a @@{b} @{variables('x')} c`);
+    assert.deepEqual(parts.map((p) => p.kind), ['text', 'expr', 'text']);
+    assert.equal(parts[0].kind === 'text' && parts[0].text, 'a @@{b} ');
+  });
+});
+
+// An '@' inside an expression: the parser reads past it (stored flows have it), the cloud refuses
+// to save it. strayAtSigns reports what the cloud reports (the at-* cases of the same set).
+describe('strayAtSigns', () => {
+  const at = (text: string, kind: 'expression' | 'segment' | 'condition') => strayAtSigns(text, kind).map((s) => s.offset);
+
+  it("a whole expression: every '@' after the leading one", () => {
+    assert.deepEqual(at("@concat('a', 'b')", 'expression'), []);
+    assert.deepEqual(at("@concat(@concat('a'), 'b')", 'expression'), [8]);
+    assert.deepEqual(at("@concat(@'a', @length('b'))", 'expression'), [8, 14]);
+    assert.deepEqual(at('@createArray(1, 2)[@add(0, 1)]', 'expression'), [19]);
+    assert.deepEqual(at("@ concat('a')", 'expression'), []);
+    assert.deepEqual(at("@'text'", 'expression'), []);
+  });
+
+  it("a segment (the inside of @{...}): every '@'", () => {
+    assert.deepEqual(at("concat('a')", 'segment'), []);
+    assert.deepEqual(at("@concat('a')", 'segment'), [0]);
+    assert.deepEqual(at(" @concat('a')", 'segment'), [1]);
+    assert.deepEqual(at("@@concat('a')", 'segment'), [0, 1]);
+    assert.deepEqual(at("@'a'", 'segment'), [0]);
+  });
+
+  it("an '@' inside a string literal is text", () => {
+    assert.deepEqual(at("@concat('a@b.c', '@x')", 'expression'), []);
+    assert.deepEqual(at("concat('@concat(1)')", 'segment'), []);
+  });
+
+  it('the message is the cloud\'s: the expression without its leading @, positions from there', () => {
+    assert.equal(
+      strayAtSigns("@concat(@concat('a'), 'b')", 'expression')[0].message,
+      "The template language expression 'concat(@concat('a'), 'b')' is not valid: the string character '@' at position '7' is not expected.",
+    );
+    assert.equal(
+      strayAtSigns(" @concat('a')", 'segment')[0].message,
+      "The template language expression ' @concat('a')' is not valid: the string character '@' at position '1' is not expected.",
+    );
+  });
+
+  it("an IR If condition: an '@' may start an operand of and/or/not or of a comparison under them", () => {
+    assert.deepEqual(at('@greater(@length(x()), 1)', 'condition'), []);
+    assert.deepEqual(at("@and(@equals(@a(), 1), not(@contains(@b(), 'x')), @empty(c()))", 'condition'), []);
+    // below an operand, and under a function the emitter does not take apart
+    assert.deepEqual(at('@greater(length(@x()), 1)', 'condition'), [16]);
+    assert.deepEqual(at('@empty(@x())', 'condition'), [7]);
+    assert.deepEqual(at("@equals(concat(@a(), 'x')?['p'], @b()[@c()])", 'condition'), [15, 38]);
+    // the same text as a plain expression allows none of them
+    assert.deepEqual(at('@greater(@length(x()), 1)', 'expression'), [9]);
+  });
+
+  it('text that does not tokenize has no result (it is a syntax error already)', () => {
+    assert.deepEqual(at("@concat('a", 'expression'), []);
+    assert.deepEqual(at('@concat(#, @x())', 'expression'), []);
   });
 });

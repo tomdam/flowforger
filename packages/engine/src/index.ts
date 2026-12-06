@@ -581,6 +581,51 @@ function getForeachConcurrency(node: any): number | null {
   return Math.min(degree, MAX_PARALLEL_CONCURRENCY);
 }
 
+/**
+ * The names a parallel iteration keeps to itself in `ctx.variables`: the loop's current item,
+ * the items of the foreach loops nested in it, and `item` (the row a Select or Filter array
+ * binds). Everything else in `ctx.variables` is a flow variable.
+ */
+function loopItemNames(foreachNode: any): Set<string> {
+  const names = new Set<string>([foreachNode.name, 'item']);
+  const visit = (nodes: any[]) => {
+    for (const n of nodes ?? []) {
+      if (n?.type === 'foreach') names.add(n.name);
+      for (const list of childLists(n ?? {})) visit(list);
+    }
+  };
+  visit(foreachNode.actions);
+  return names;
+}
+
+/**
+ * `ctx.variables` for one iteration of a parallel foreach. A flow's variables belong to the
+ * run, not to the iteration: in the cloud every iteration reads and writes the same variable,
+ * Increment/Decrement/Append are applied one after the other (none is lost) and a Set by one
+ * iteration is what the others read from then on. So flow variables are read from and written
+ * to the parent's `variables`, and only the loop items (`own`) are the iteration's. A copy per
+ * iteration, written back when the iteration ends, loses every update but the last one's.
+ *
+ * `parent.variables` is read on each access, since hosts replace that object.
+ */
+function iterationVariables(parent: RunContext, own: Set<string>): Record<string, any> {
+  const local: Record<string, any> = {};
+  const store = (key: string | symbol): Record<string | symbol, any> =>
+    typeof key === 'string' && !own.has(key) ? parent.variables : local;
+  return new Proxy(local, {
+    get: (_t, key) => store(key)[key],
+    set: (_t, key, value) => {
+      store(key)[key] = value;
+      return true;
+    },
+    has: (_t, key) => key in store(key),
+    deleteProperty: (_t, key) => delete store(key)[key],
+    ownKeys: () => [...new Set([...Reflect.ownKeys(parent.variables).filter(k => store(k) !== local), ...Reflect.ownKeys(local)])],
+    getOwnPropertyDescriptor: (_t, key) =>
+      key in store(key) ? { value: store(key)[key], writable: true, enumerable: true, configurable: true } : undefined,
+  });
+}
+
 export async function run(flow: FlowIR, options: RunOptions = {}): Promise<RunResult> {
   const { connectors = {}, logger, secrets = {}, input, variables = {}, parameterOverrides, loadChildFlow } = options;
 
@@ -1041,8 +1086,9 @@ async function executeNodeInner(
         statuses.set(childNode.name, childResult.status);
         recordChildResult({ name: childNode.name, ...record });
 
-        // Merge variables back
-        c.variables = { ...c.variables, ...childResult.variables };
+        // No variables to take over: the child changed `c.variables` in place, and
+        // `childResult.variables` is a snapshot of it. Copying the snapshot back would undo
+        // what a parallel iteration changed since it was taken.
 
         // Record scope/if/switch descendants for runAfter tracking
         if (childResult._childTrace) {
@@ -1651,7 +1697,7 @@ async function executeNodeInner(
       const condition = ifNode.condition as string;
 
       try {
-        const conditionResult = evalExpression(condition, ctx);
+        const conditionResult = evalExpression(condition, ctx, 'condition');
         const pass = Boolean(conditionResult);
 
         const childTrace: TraceEntry[] = [];
@@ -1753,16 +1799,19 @@ async function executeNodeInner(
       } else {
         // ── Parallel path ──
         const stopSignal: StopSignal = { stopped: false };
+        const itemNames = loopItemNames(foreachNode);
 
         const poolResults = await runWithConcurrency(
           itemsArray.map((item, index) => ({ item, index })),
           concurrency,
           async ({ item, index }) => {
-            // Create per-iteration context with isolated variables and actions
+            // Per-iteration context: its own loop items and action outputs, the flow's variables.
             const frame: IterationFrame = { loopName: node.name, index, item };
+            const variables = iterationVariables(ctx, itemNames);
+            variables[node.name] = item;
             const iterCtx: RunContext = {
               ...ctx,
-              variables: { ...ctx.variables, [node.name]: item },
+              variables,
               actions: new Map(ctx.actions),
               iterationInfo: frame,
               iterationStack: [...prevIterationStack, frame],
@@ -1772,13 +1821,6 @@ async function executeNodeInner(
 
             const iterationActions: TraceEntry[] = [];
             const result = await runChildNodes(foreachNode.actions || [], iterationActions, undefined, undefined, iterCtx);
-
-            // Write variable mutations back to parent ctx (intentionally unsafe, matching PA behavior)
-            for (const [key, value] of Object.entries(iterCtx.variables)) {
-              if (key !== node.name) {
-                ctx.variables[key] = value;
-              }
-            }
 
             if (result.stopped) stopSignal.stopped = true;
             if (result._stopped) {

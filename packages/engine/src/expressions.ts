@@ -1,5 +1,5 @@
 import type { RunContext } from './index.js';
-import { tryEvaluate } from './expr/evaluator.js';
+import { tryEvaluate, type ExpressionKind } from './expr/evaluator.js';
 import './expr/functions/index.js';
 
 /**
@@ -86,10 +86,13 @@ export function navigatePath(obj: any, pathExpr: string): any {
  * references an unknown function is returned verbatim (trimmed) rather than
  * throwing. Errors thrown BY expression functions (e.g. addProperty on a
  * duplicate key, json() on invalid input) propagate to the caller.
+ *
+ * `kind` 'condition' is a Flow IR If condition, where an '@' may start an operand
+ * (`@greater(@length(x), 1)`): the emitter deploys the operands as separate values.
  */
-export function evalExpression(expression: string, ctx: RunContext): any {
+export function evalExpression(expression: string, ctx: RunContext, kind: ExpressionKind = 'expression'): any {
   if (!expression) return undefined;
-  const attempt = tryEvaluate(String(expression), ctx);
+  const attempt = tryEvaluate(String(expression), ctx, kind);
   if (attempt.ok) return attempt.value;
   if (attempt.error !== undefined) throw attempt.error;
   return String(expression).trim();

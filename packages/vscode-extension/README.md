@@ -8,7 +8,7 @@ Build Power Automate and Logic Apps flows as TypeScript — with IntelliSense, l
 
 - **IntelliSense**: Autocomplete for `ctx.*` methods, connectors, action names, and variables
 - **Schema Completions**: Inside `ctx.connectors.dataverse.*` / `ctx.connectors.sharepoint.*` calls, autocomplete real table logical names, SharePoint sites and lists, and column/field names (in `item: {...}` keys and `$select`/`$orderby`/`$filter` strings), read live from your environment. Run **FlowForger: Connect Data Sources** once to sign in — typing never triggers a sign-in prompt on its own.
-- **Diagnostics**: Real-time error detection for invalid references, missing decorators
+- **Diagnostics**: Real-time error detection for invalid references and missing decorators, plus what Power Automate would refuse when you save the flow: connector parameters the cloud operation does not define (such as `$select` on SharePoint Get items), an `@` inside an expression, and a variable update that reads the variable itself. A flow description over 1,024 characters is a warning: the flow still deploys, but the designer cannot save it
 - **Hover Documentation**: Rich documentation for methods and decorators
 - **Snippets**: 20+ code snippets for common patterns
 - **Syntax Highlighting**: Special highlighting for FlowForger decorators and methods

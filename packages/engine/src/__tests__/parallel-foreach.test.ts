@@ -427,8 +427,7 @@ describe('parallel foreach: variable mutations', () => {
 
     const result = await run(flow);
 
-    // Should succeed (or at least not crash) - variable mutations in parallel
-    // are allowed but unsafe in Power Automate
+    // The count itself is checked in "variables are the flow's, not the iteration's" below.
     assert.equal(result.status, 'Succeeded', 'flow should succeed');
 
     const foreachTrace = result.trace.find((t) => t.name === 'ParallelLoop');
@@ -620,5 +619,146 @@ describe('parallel foreach: nested foreach', () => {
     // Inner items should NOT appear at top-level trace
     const topLevelInner = result.trace.find((t) => t.name === 'InnerLoop');
     assert.equal(topLevelInner, undefined, 'inner foreach should not be in top-level trace');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 12. Variables are shared between parallel iterations
+// ---------------------------------------------------------------------------
+describe('parallel foreach: variables are the flow\'s, not the iteration\'s', () => {
+  /** Waits `ms` milliseconds, so iterations overlap and finish in a known order. */
+  const waitConnector: BaseConnector = {
+    async invoke(_operation: string, inputs: any) {
+      await new Promise((r) => setTimeout(r, Number(inputs?.ms ?? 0)));
+      return { waited: inputs?.ms };
+    },
+  };
+  const wait = (name: string, msExpression: string | number): Node =>
+    ({ id: `con_${name}`, name, type: 'connector', connector: 'wait', operation: 'wait', params: { ms: msExpression } }) as any;
+  const init = (variableName: string, type: string, value: any): Node =>
+    ({ id: `act_init_${variableName}`, name: `Initialize_${variableName}`, type: 'action', kind: 'initializevariable', inputs: { variableName, type, value } }) as any;
+  const compose = (name: string, value: any): Node =>
+    ({ id: `act_${name}`, name, type: 'action', kind: 'compose', inputs: { value } }) as any;
+  const outputsOf = (result: Awaited<ReturnType<typeof run>>, name: string) => result.trace.find((t) => t.name === name)?.outputs;
+
+  it('counts every Increment variable of iterations that overlap', async () => {
+    const loop = makeParallelForeach({
+      itemsExpression: '@createArray(5, 4, 3, 2, 1)',
+      repetitions: 5,
+      actions: [
+        // The first item waits longest, so the iterations finish in reverse order.
+        wait('Wait', "@mul(items('ParallelLoop'), 5)"),
+        { id: 'act_inc', name: 'Increment_counter', type: 'action', kind: 'incrementvariable', inputs: { name: 'counter', value: 1 } } as any,
+      ],
+    });
+    const flow = makeFlow('parallel-increment', [init('counter', 'Integer', 0), loop, compose('Total', "@variables('counter')")]);
+
+    const result = await run(flow, { connectors: { wait: waitConnector } });
+
+    assert.equal(result.status, 'Succeeded');
+    assert.equal(outputsOf(result, 'Total'), 5);
+  });
+
+  it('counts every Decrement variable of iterations that overlap', async () => {
+    const loop = makeParallelForeach({
+      itemsExpression: '@createArray(3, 2, 1)',
+      repetitions: 3,
+      actions: [
+        wait('Wait', "@mul(items('ParallelLoop'), 5)"),
+        { id: 'act_dec', name: 'Decrement_left', type: 'action', kind: 'decrementvariable', inputs: { name: 'left', value: 2 } } as any,
+      ],
+    });
+    const flow = makeFlow('parallel-decrement', [init('left', 'Integer', 10), loop, compose('Left', "@variables('left')")]);
+
+    const result = await run(flow, { connectors: { wait: waitConnector } });
+
+    assert.equal(outputsOf(result, 'Left'), 4);
+  });
+
+  it('keeps every Append to string variable, in the order the iterations finish', async () => {
+    const loop = makeParallelForeach({
+      itemsExpression: '@createArray(3, 2, 1)',
+      repetitions: 3,
+      actions: [
+        wait('Wait', "@mul(items('ParallelLoop'), 10)"),
+        { id: 'act_app', name: 'Append_text', type: 'action', kind: 'appendtostringvariable', inputs: { name: 'text', value: "@{items('ParallelLoop')}" } } as any,
+      ],
+    });
+    const flow = makeFlow('parallel-append-string', [init('text', 'String', ''), loop, compose('Text', "@variables('text')")]);
+
+    const result = await run(flow, { connectors: { wait: waitConnector } });
+
+    assert.equal(outputsOf(result, 'Text'), '123');
+  });
+
+  it('keeps every Append to array variable', async () => {
+    const loop = makeParallelForeach({
+      itemsExpression: '@createArray(3, 2, 1)',
+      repetitions: 3,
+      actions: [
+        wait('Wait', "@mul(items('ParallelLoop'), 10)"),
+        { id: 'act_app', name: 'Append_to_rows', type: 'action', kind: 'appendtoarrayvariable', inputs: { name: 'rows', value: "@items('ParallelLoop')" } } as any,
+      ],
+    });
+    const flow = makeFlow('parallel-append-array', [init('rows', 'Array', []), loop, compose('Rows', "@variables('rows')")]);
+
+    const result = await run(flow, { connectors: { wait: waitConnector } });
+
+    assert.deepEqual(outputsOf(result, 'Rows'), [1, 2, 3]);
+  });
+
+  it('lets an iteration read what another iteration has set meanwhile', async () => {
+    // Item 0 sets the variable at once; item 30 waits and reads it afterwards.
+    const loop = makeParallelForeach({
+      itemsExpression: '@createArray(0, 30)',
+      repetitions: 2,
+      actions: [
+        {
+          id: 'if_first', name: 'Check_first', type: 'if', condition: "@equals(items('ParallelLoop'), 0)",
+          actions: [{ id: 'act_set', name: 'Set_flag', type: 'action', kind: 'setvariable', inputs: { name: 'flag', value: 'set by the other iteration' } } as any],
+          elseActions: [],
+        } as any,
+        wait('Wait', "@items('ParallelLoop')"),
+        compose('Read_flag', "@variables('flag')"),
+      ],
+    });
+    const flow = makeFlow('parallel-shared-read', [init('flag', 'String', 'initial'), loop, compose('Flag', "@variables('flag')")]);
+
+    const result = await run(flow, { connectors: { wait: waitConnector } });
+
+    const iterations = result.trace.find((t) => t.name === 'ParallelLoop')!.iterations!;
+    const readIn = (index: number) => iterations[index].actions.find((a) => a.name === 'Read_flag')?.outputs;
+    assert.equal(readIn(1), 'set by the other iteration');
+    assert.equal(outputsOf(result, 'Flag'), 'set by the other iteration');
+  });
+
+  it('keeps the current item of the loop, and of a loop nested in it, per iteration', async () => {
+    const inner: Node = {
+      id: 'fe_inner', name: 'InnerLoop', type: 'foreach', itemsExpression: '@createArray(1, 2)',
+      actions: [
+        wait('Wait_inner', 5),
+        compose('Pair', "@concat(items('ParallelLoop'), items('InnerLoop'))"),
+        { id: 'act_inc', name: 'Increment_pairs', type: 'action', kind: 'incrementvariable', inputs: { name: 'pairs', value: 1 } } as any,
+      ],
+    } as any;
+    const loop = makeParallelForeach({ itemsExpression: "@createArray('A', 'B', 'C')", repetitions: 3, actions: [inner] });
+    const flow = makeFlow('parallel-nested-items', [init('pairs', 'Integer', 0), loop, compose('Pairs', "@variables('pairs')")]);
+
+    const result = await run(flow, { connectors: { wait: waitConnector } });
+
+    const iterations = result.trace.find((t) => t.name === 'ParallelLoop')!.iterations!;
+    const pairs = iterations.map((it) =>
+      it.actions.find((a) => a.name === 'InnerLoop')!.iterations!.map((inn) => inn.actions.find((a) => a.name === 'Pair')?.outputs));
+    assert.deepEqual(pairs, [['A1', 'A2'], ['B1', 'B2'], ['C1', 'C2']]);
+    assert.equal(outputsOf(result, 'Pairs'), 6);
+  });
+
+  it('leaves no loop item among the variables after the loop', async () => {
+    const loop = makeParallelForeach({ itemsExpression: '@createArray(1, 2)', repetitions: 2, actions: [compose('Item', "@items('ParallelLoop')")] });
+
+    const loopResult = await executeNode(loop, makeContext({ kept: 'x' }));
+
+    assert.equal(loopResult.status, 'Succeeded');
+    assert.deepEqual(loopResult.variables, { kept: 'x' });
   });
 });

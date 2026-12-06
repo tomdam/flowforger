@@ -36,10 +36,12 @@ import {
   ParseError,
   expressionSaveErrors,
   expressionRuntimeErrors,
+  strayAtSigns,
   type ExprNode,
 } from '@flowforger/expressions';
 import { getPositionFromOffset } from '../analyzer/dsl-parser.js';
-import { invalidActionNameParts } from '@flowforger/ir';
+import { invalidActionNameParts, MAX_FLOW_DESCRIPTION_LENGTH, flowDescriptionTooLongMessage } from '@flowforger/ir';
+import { findUndefinedCloudParameters, undefinedCloudParameterMessage } from '@flowforger/connectors-shared';
 
 /**
  * A diagnostic message with location information.
@@ -115,6 +117,14 @@ export interface DiagnosticsOptions {
   checkParallelLoopState?: boolean;
   /** Check that actions only read actions on their runAfter path (DSL048) */
   checkRunAfterPath?: boolean;
+  /** Check connector call parameters against the parameters the cloud operation defines (DSL052) */
+  checkConnectorParameters?: boolean;
+  /** Check for ctx.eval('@…') used inside another expression (DSL053) */
+  checkNestedEval?: boolean;
+  /** Check variable updates whose value reads the variable itself (DSL054) */
+  checkVariableSelfReference?: boolean;
+  /** Check the flow description against the designer's 1024-character limit (DSL055) */
+  checkFlowDescriptionLength?: boolean;
   /**
    * Report TypeScript parse errors (DSL051). TypeScript recovers from most syntax errors, so
    * without this the recovered AST is analysed — and compiled — as if the source were valid.
@@ -151,6 +161,10 @@ const defaultOptions: DiagnosticsOptions = {
   checkTriggerOptions: true,
   checkParallelLoopState: true,
   checkRunAfterPath: true,
+  checkConnectorParameters: true,
+  checkNestedEval: true,
+  checkVariableSelfReference: true,
+  checkFlowDescriptionLength: true,
   checkSyntax: true,
 };
 
@@ -287,6 +301,26 @@ export function getDiagnostics(
   // Check that actions only read actions on their runAfter path (DSL048)
   if (opts.checkRunAfterPath) {
     diagnostics.push(...checkRunAfterPath(sourceFile, index));
+  }
+
+  // Check connector parameters the cloud operation does not define (DSL052)
+  if (opts.checkConnectorParameters) {
+    diagnostics.push(...checkConnectorParameters(sourceFile));
+  }
+
+  // Check ctx.eval('@…') inside another expression (DSL053)
+  if (opts.checkNestedEval) {
+    diagnostics.push(...checkNestedEval(sourceFile));
+  }
+
+  // Check variable updates whose value reads the variable itself (DSL054)
+  if (opts.checkVariableSelfReference) {
+    diagnostics.push(...checkVariableSelfReference(sourceFile));
+  }
+
+  // Check the flow description's length (DSL055)
+  if (opts.checkFlowDescriptionLength) {
+    diagnostics.push(...checkFlowDescriptionLength(sourceFile));
   }
 
   // Check for quoted spread / self-referential array reassignment (DSL028, DSL029)
@@ -917,6 +951,22 @@ function getCtxActionCallText(call: ts.CallExpression): string | undefined {
 }
 
 /**
+ * For an un-awaited action call that is used as a value inside another expression (an argument,
+ * a template literal, an operand): what to write instead, since 'await' is not the fix there.
+ * Undefined for a call that stands on its own (a statement, a declared or assigned value).
+ */
+function actionAsValueHint(call: ts.CallExpression): string | undefined {
+  const n = outermostWrapper(call);
+  const p = n.parent;
+  if (!p || ts.isExpressionStatement(p) || ts.isVariableDeclaration(p)) return undefined;
+  if (ts.isBinaryExpression(p) && ASSIGNMENT_OPERATORS.has(p.operatorToken.kind) && p.right === n) return undefined;
+  if (ctxMethodName(call) === 'join') {
+    return "ctx.join(name, from, joinWith) is the Join action. To join an array inside an expression, call join on the array: arr.join(', ') compiles to join(arr, ', ').";
+  }
+  return "Run it as its own statement ('await ctx.…(\"Name\", …)') and read its result with ctx.outputs('Name') or ctx.body('Name').";
+}
+
+/**
  * Check for action calls missing 'await'.
  * Without await, action calls are silently omitted from the compiled flow.
  */
@@ -942,7 +992,7 @@ function checkMissingAwait(sourceFile: ts.SourceFile): Diagnostic[] {
         diagnostics.push({
           code: DiagnosticCodes.DSL017.code,
           severity: DiagnosticCodes.DSL017.severity,
-          message: DiagnosticCodes.DSL017.format!(callText),
+          message: DiagnosticCodes.DSL017.format!(callText, actionAsValueHint(node)),
           range: { start: startPos, end: endPos },
           source: 'flowforger',
         });
@@ -1315,6 +1365,67 @@ function checkRunAfterAnnotations(sourceFile: ts.SourceFile, index: SymbolIndex)
   return diagnostics;
 }
 
+/** The text of a JSDoc comment, as the transformer reads a description from one. */
+function jsDocCommentText(comment: string): string {
+  return comment
+    .replace(/^\/\*\*\s*/, '')
+    .replace(/\s*\*\/\s*$/, '')
+    .split('\n')
+    .map((line) => line.replace(/^\s*\*? ?/, ''))
+    .join('\n')
+    .trim();
+}
+
+/**
+ * DSL055: a flow description over 1024 characters. It deploys, but the designer then refuses to
+ * save the flow ("WorkflowDescriptionTooLong"). The description is found the way the transformer
+ * finds it: `description` in @Flow({ ... }), else the JSDoc above the class, else the file's
+ * first JSDoc comment.
+ */
+function checkFlowDescriptionLength(sourceFile: ts.SourceFile): Diagnostic[] {
+  const flowClass = findFlowClass(sourceFile);
+  if (!flowClass) return [];
+
+  let found: { text: string; start: number; end: number } | undefined;
+  for (const decorator of flowClass.modifiers ?? []) {
+    if (found || !ts.isDecorator(decorator) || !ts.isCallExpression(decorator.expression)) continue;
+    const callee = decorator.expression.expression;
+    const arg = decorator.expression.arguments[0];
+    if (!ts.isIdentifier(callee) || callee.text !== 'Flow' || !arg || !ts.isObjectLiteralExpression(arg)) continue;
+    for (const prop of arg.properties) {
+      if (ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name) && prop.name.text === 'description' &&
+          ts.isStringLiteral(prop.initializer) && prop.initializer.text) {
+        found = { text: prop.initializer.text, start: prop.initializer.getStart(sourceFile), end: prop.initializer.getEnd() };
+        break;
+      }
+    }
+  }
+  if (!found) {
+    const jsDoc = (flowClass as ts.ClassDeclaration & { jsDoc?: ts.Node[] }).jsDoc?.[0];
+    const text = jsDoc ? jsDocCommentText(jsDoc.getText(sourceFile)) : '';
+    if (jsDoc && text) found = { text, start: jsDoc.getStart(sourceFile), end: jsDoc.getStart(sourceFile) + 3 };
+  }
+  if (!found) {
+    const first = sourceFile.statements[0];
+    const ranges = first ? ts.getLeadingCommentRanges(sourceFile.text, first.getFullStart()) ?? [] : [];
+    const range = ranges.find((r) => sourceFile.text.startsWith('/**', r.pos));
+    const text = range ? jsDocCommentText(sourceFile.text.slice(range.pos, range.end)) : '';
+    if (range && text) found = { text, start: range.pos, end: range.pos + 3 };
+  }
+  if (!found || found.text.length <= MAX_FLOW_DESCRIPTION_LENGTH) return [];
+
+  return [{
+    code: DiagnosticCodes.DSL055.code,
+    severity: DiagnosticCodes.DSL055.severity,
+    message: DiagnosticCodes.DSL055.format(flowDescriptionTooLongMessage(found.text.length)),
+    range: {
+      start: sourceFile.getLineAndCharacterOfPosition(found.start),
+      end: sourceFile.getLineAndCharacterOfPosition(found.end),
+    },
+    source: 'flowforger',
+  }];
+}
+
 /**
  * Check for empty @Flow name (DSL023).
  */
@@ -1593,6 +1704,89 @@ function checkHttpRetryPolicyInputs(sourceFile: ts.SourceFile): Diagnostic[] {
               source: 'flowforger',
             });
           }
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return diagnostics;
+}
+
+/** The name of an object-literal property written as an identifier or a string literal. */
+function literalPropertyName(prop: ts.ObjectLiteralElementLike): string | undefined {
+  if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) return undefined;
+  const name = prop.name;
+  return ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name) ? name.text : undefined;
+}
+
+/**
+ * The parameter keys one property of a connector call's params object compiles to. A nested
+ * object literal is flattened to `parent/child` keys, as the transformer's flattenParams does
+ * (a key that already has a "/" or starts with "__" keeps its value as is).
+ */
+function connectorParameterKeys(prop: ts.ObjectLiteralElementLike, prefix = ''): string[] {
+  const name = literalPropertyName(prop);
+  if (name === undefined) return [];
+  const key = prefix ? `${prefix}/${name}` : name;
+  if (
+    ts.isPropertyAssignment(prop) &&
+    ts.isObjectLiteralExpression(prop.initializer) &&
+    !name.includes('/') &&
+    !name.startsWith('__')
+  ) {
+    const nested = prop.initializer.properties.flatMap((p) => connectorParameterKeys(p, key));
+    // An empty object, or one with only spreads/computed names, stays a value of its own key.
+    return nested.length > 0 ? nested : [key];
+  }
+  return [key];
+}
+
+/** `ctx.connectors.<connector>.<Operation>` (dot or bracket notation with string literals). */
+function connectorCallTarget(callee: ts.Expression): { connector: string; operation: string } | undefined {
+  const memberName = (e: ts.Expression): string | undefined =>
+    ts.isPropertyAccessExpression(e) ? e.name.text
+    : ts.isElementAccessExpression(e) && ts.isStringLiteralLike(e.argumentExpression) ? e.argumentExpression.text
+    : undefined;
+  const parent = (e: ts.Expression): ts.Expression | undefined =>
+    ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e) ? e.expression : undefined;
+
+  const operation = memberName(callee);
+  const connectorAccess = parent(callee);
+  const connector = connectorAccess && memberName(connectorAccess);
+  const connectorsAccess = connectorAccess && parent(connectorAccess);
+  if (!operation || !connector || !connectorsAccess) return undefined;
+  if (!ts.isPropertyAccessExpression(connectorsAccess) || connectorsAccess.name.text !== 'connectors') return undefined;
+  if (!ts.isIdentifier(connectorsAccess.expression) || connectorsAccess.expression.text !== 'ctx') return undefined;
+  return { connector, operation };
+}
+
+/**
+ * DSL052: a parameter in `ctx.connectors.<connector>.<Operation>('Name', { ... })` that the cloud
+ * operation does not define. Power Automate refuses such a flow on save
+ * (WorkflowOperationParametersExtraParameter), so a flow must not pass one. Only operations with
+ * a known parameter list are checked (@flowforger/connectors-shared, cloud-operations.ts), and
+ * only properties written literally: a spread or a computed name is left to the IR check
+ * (CONNECTOR_PARAM_UNDEFINED), which `flowforger validate` runs on a clean DSL pass.
+ */
+function checkConnectorParameters(sourceFile: ts.SourceFile): Diagnostic[] {
+  const diagnostics: Diagnostic[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node) && node.arguments.length >= 2 && ts.isObjectLiteralExpression(node.arguments[1])) {
+      const target = connectorCallTarget(node.expression);
+      if (target) {
+        for (const prop of node.arguments[1].properties) {
+          const checked = findUndefinedCloudParameters(target.connector, target.operation, connectorParameterKeys(prop));
+          // One diagnostic per property: a nested object's keys all fail under the same name.
+          const first = checked?.undefined[0];
+          if (!checked || !first) continue;
+          diagnostics.push({
+            code: DiagnosticCodes.DSL052.code,
+            severity: DiagnosticCodes.DSL052.severity,
+            message: DiagnosticCodes.DSL052.format!(undefinedCloudParameterMessage(checked.operation, first)),
+            range: getNodeRange(sourceFile, prop.name ?? prop),
+            source: 'flowforger',
+          });
         }
       }
     }
@@ -2663,7 +2857,10 @@ function checkEvalExpressions(sourceFile: ts.SourceFile): Diagnostic[] {
     ) {
       const arg = node.arguments[0];
       if (ts.isNoSubstitutionTemplateLiteral(arg) || ts.isStringLiteral(arg)) {
-        checkEvalLiteral(sourceFile, arg, diagnostics);
+        // The whole condition of an 'if' is deployed as a condition object (see strayAtSigns).
+        const whole = outermostWrapper(node);
+        const isIfCondition = !!whole.parent && ts.isIfStatement(whole.parent) && whole.parent.expression === whole;
+        checkEvalLiteral(sourceFile, arg, diagnostics, isIfCondition);
       }
     }
     ts.forEachChild(node, visit);
@@ -2675,7 +2872,8 @@ function checkEvalExpressions(sourceFile: ts.SourceFile): Diagnostic[] {
 function checkEvalLiteral(
   sourceFile: ts.SourceFile,
   arg: ts.NoSubstitutionTemplateLiteral | ts.StringLiteral,
-  diagnostics: Diagnostic[]
+  diagnostics: Diagnostic[],
+  isIfCondition = false
 ): void {
   const content = arg.text; // cooked (escapes processed)
   const literalStart = arg.getStart(sourceFile);
@@ -2768,6 +2966,10 @@ function checkEvalLiteral(
       pushSyntax(message, pos, content.length - pos);
       return;
     }
+    // An '@' inside the expression: the parser reads past it, the cloud refuses to save it.
+    for (const at of strayAtSigns(trimmed, isIfCondition ? 'condition' : 'expression')) {
+      pushSyntax(at.message + " An '@' starts an expression and cannot appear inside one: remove it.", leadWs + at.offset, 1);
+    }
     pushUnknowns(node);
     pushSaveErrors(node);
     return;
@@ -2782,8 +2984,355 @@ function checkEvalLiteral(
     }
     for (const part of parts) {
       if (part.kind !== 'expr') continue;
+      for (const at of strayAtSigns(part.raw, 'segment')) {
+        pushSyntax(at.message + " An '@' starts an expression and cannot appear inside one: write @{concat(...)}, not @{@concat(...)}.", part.start + 2 + at.offset, 1);
+      }
       pushUnknowns(part.node);
       pushSaveErrors(part.node);
     }
   }
 }
+
+// ---------------------------------------------------------------------------------------------
+// ctx.eval('@…') inside another expression (DSL053) and variable self-references (DSL054)
+// ---------------------------------------------------------------------------------------------
+
+/** 'node' with the parentheses, casts and '!' around it: the outermost of those wrappers. */
+function outermostWrapper(node: ts.Node): ts.Node {
+  let n = node;
+  while (
+    n.parent &&
+    (ts.isParenthesizedExpression(n.parent) ||
+      ts.isAsExpression(n.parent) ||
+      ts.isNonNullExpression(n.parent) ||
+      ts.isTypeAssertionExpression(n.parent) ||
+      ts.isSatisfiesExpression(n.parent))
+  ) {
+    n = n.parent;
+  }
+  return n;
+}
+
+/** The ctx method a call names (ctx.eval(...) gives 'eval'), or undefined. */
+function ctxMethodName(node: ts.Node): string | undefined {
+  if (
+    ts.isCallExpression(node) &&
+    ts.isPropertyAccessExpression(node.expression) &&
+    ts.isIdentifier(node.expression.expression) &&
+    node.expression.expression.text === 'ctx'
+  ) {
+    return node.expression.name.text;
+  }
+  return undefined;
+}
+
+/** ctx methods that build an expression from their arguments (not actions, not connector calls). */
+const CTX_EXPRESSION_HELPERS = new Set(
+  flowContextMethods.filter((m) => m.category !== 'Action' && m.category !== 'Connector').map((m) => m.name)
+);
+
+const ASSIGNMENT_OPERATORS = new Set([
+  ts.SyntaxKind.EqualsToken,
+  ts.SyntaxKind.PlusEqualsToken,
+  ts.SyntaxKind.MinusEqualsToken,
+]);
+
+/** The literal start of a ctx.eval argument: a string, or a template literal up to its first \${. */
+function evalLiteralStart(arg: ts.Expression): string | undefined {
+  if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) return arg.text;
+  if (ts.isTemplateExpression(arg)) return arg.head.text;
+  return undefined;
+}
+
+/** True when a ctx.eval argument is one '@{...}' from its first to its last character. */
+function isWholeInterpolation(arg: ts.Expression | undefined): boolean {
+  if (!arg) return false;
+  const text =
+    ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)
+      ? arg.text
+      : ts.isTemplateExpression(arg)
+        ? arg.getText().slice(1, -1)
+        : undefined;
+  if (text === undefined) return false;
+  const trimmed = text.trim();
+  return trimmed.startsWith('@{') && trimmed.endsWith('}');
+}
+
+/** nestedEvalPosition's answer for ctx.eval(...).x, ctx.eval(...)?.['x'] and ctx.eval(...).join(...). */
+const ACCESS_ON_EVAL = 'a property or method access';
+
+/** True when 'node' is part of the condition of an 'if' statement. */
+function isInIfCondition(node: ts.Node): boolean {
+  for (let n = node; n.parent; n = n.parent) {
+    if (ts.isIfStatement(n.parent)) return n.parent.expression === n;
+    if (ts.isStatement(n.parent)) return false;
+  }
+  return false;
+}
+
+/**
+ * What a ctx.eval call is nested in when it is part of a larger expression; undefined when it is
+ * a whole value (an action input, an assigned value, a loop source) or the position is not one of
+ * the shapes below. Measured against the transformer: in each of them the eval text lands inside
+ * the surrounding expression with its '@'.
+ */
+function nestedEvalPosition(call: ts.CallExpression): string | undefined {
+  const n = outermostWrapper(call);
+  const p = n.parent;
+  if (!p) return undefined;
+  if (ts.isTemplateSpan(p)) return 'a template literal';
+  if ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === n) {
+    return ACCESS_ON_EVAL;
+  }
+  if (ts.isCallExpression(p) && p.arguments.some((a) => a === n)) {
+    const method = ctxMethodName(p);
+    if (!method || getCtxActionCallText(p) || !CTX_EXPRESSION_HELPERS.has(method)) return undefined;
+    // ctx.braced(ctx.eval('@{...}')) is what the generator writes for a value that is one @{...}:
+    // the transformer passes text that starts with '@{' and ends with '}' through unchanged.
+    if (method === 'braced' && isWholeInterpolation(call.arguments[0])) return undefined;
+    return 'ctx.' + method + '(...)';
+  }
+  if (ts.isBinaryExpression(p)) {
+    if (ASSIGNMENT_OPERATORS.has(p.operatorToken.kind) && p.right === n) return undefined;
+    return "a '" + p.operatorToken.getText() + "' expression";
+  }
+  if (ts.isPrefixUnaryExpression(p)) {
+    // 'do { } while (!(cond))' is how an Until is written: the '!' is taken off, not compiled.
+    const outer = outermostWrapper(p);
+    if (p.operator === ts.SyntaxKind.ExclamationToken && outer.parent && ts.isDoStatement(outer.parent) && outer.parent.expression === outer) return undefined;
+    return "a '" + (ts.tokenToString(p.operator) ?? '!') + "' expression";
+  }
+  if (ts.isConditionalExpression(p)) return "a conditional ('? :') expression";
+  return undefined;
+}
+
+/**
+ * DSL053: ctx.eval('@…') used as part of another expression. ctx.eval returns its text as
+ * written, so the '@' ends up inside the compiled expression ("@{@if(...)}",
+ * "@concat(@length(...))"), which the cloud refuses to save (conformance/save-rules/expressions.mjs,
+ * the at-* cases). An 'if' condition is left to the IR check (EXPR_NESTED_AT): the emitter deploys
+ * the operands of its comparisons as separate values, where a leading '@' is right.
+ */
+function checkNestedEval(sourceFile: ts.SourceFile): Diagnostic[] {
+  const diagnostics: Diagnostic[] = [];
+  const flowClass = findFlowClass(sourceFile);
+  const actionMethod = flowClass && findActionMethod(flowClass);
+  if (!actionMethod?.body) return diagnostics;
+
+  function visit(node: ts.Node): void {
+    if (ts.isCallExpression(node) && ctxMethodName(node) === 'eval' && node.arguments.length > 0) {
+      const text = evalLiteralStart(node.arguments[0])?.trimStart();
+      if (text !== undefined && text.startsWith('@') && !text.startsWith('@@') && !isInIfCondition(node)) {
+        const where = nestedEvalPosition(node);
+        if (where) {
+          diagnostics.push({
+            code: DiagnosticCodes.DSL053.code,
+            severity: DiagnosticCodes.DSL053.severity,
+            message: DiagnosticCodes.DSL053.format(where, where === ACCESS_ON_EVAL ? where : undefined),
+            range: {
+              start: getPositionFromOffset(sourceFile, node.getStart(sourceFile)),
+              end: getPositionFromOffset(sourceFile, node.getEnd()),
+            },
+            source: 'flowforger',
+          });
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(actionMethod.body);
+  return diagnostics;
+}
+
+/** True when an expression text or @{...} template calls variables('<name>') (names ignore case). */
+function expressionReadsVariable(text: string, lowerName: string): boolean {
+  const nodes: ExprNode[] = [];
+  const trimmed = text.trim();
+  if (trimmed.startsWith('@') && !trimmed.startsWith('@{') && !trimmed.startsWith('@@')) {
+    try {
+      nodes.push(parseExpression(trimmed));
+    } catch {
+      // not an expression: fall through to the text test
+    }
+  } else if (text.includes('@{')) {
+    for (const part of parseTemplateWithDiagnostics(text).parts) if (part.kind === 'expr') nodes.push(part.node);
+  } else {
+    return false;
+  }
+  const reads = (n: ExprNode): boolean => {
+    if (n.kind !== 'call') return false;
+    const first = n.args[0];
+    if (n.name.toLowerCase() === 'variables' && first?.kind === 'str' && first.value.toLowerCase() === lowerName) return true;
+    return n.args.some(reads) || n.path.some((seg) => seg.kind === 'index' && reads(seg.expr));
+  };
+  return nodes.some(reads);
+}
+
+/**
+ * DSL054: a variable update whose value reads the variable it changes, however deep in the value.
+ * The cloud refuses to save Set, Append to array/string, Increment and Decrement variable alike
+ * ("Self reference is not supported when updating the value of variable 'x'";
+ * conformance/save-rules/structure.mjs, the self-* cases). The transformer's own rewrites are
+ * followed: 'x = x + n' on a number is Increment by n and 'x = x - n' is Decrement by n, so only
+ * 'n' counts as the value there. 'x = [...x, v]' and 'x.concat(v)' are DSL029.
+ */
+function checkVariableSelfReference(sourceFile: ts.SourceFile): Diagnostic[] {
+  const diagnostics: Diagnostic[] = [];
+  const flowClass = findFlowClass(sourceFile);
+  const actionMethod = flowClass && findActionMethod(flowClass);
+  if (!actionMethod?.body) return diagnostics;
+
+  // The flow variables ('let') and the const aliases the transformer inlines, by name.
+  const variables = new Map<string, ts.VariableDeclaration>();
+  const aliases = new Map<string, ts.Expression>();
+  const collect = (node: ts.Node): void => {
+    if (ts.isVariableDeclarationList(node)) {
+      const isConst = (node.flags & ts.NodeFlags.Const) !== 0;
+      for (const d of node.declarations) {
+        if (!ts.isIdentifier(d.name)) continue;
+        if (!isConst) variables.set(d.name.text, d);
+        else if (d.initializer && !ts.isAwaitExpression(d.initializer)) aliases.set(d.name.text, d.initializer);
+      }
+    }
+    ts.forEachChild(node, collect);
+  };
+  collect(actionMethod.body);
+
+  const isNumeric = (d: ts.VariableDeclaration): boolean => {
+    if (d.type) return d.type.kind === ts.SyntaxKind.NumberKeyword;
+    const init = d.initializer;
+    return !!init && (ts.isNumericLiteral(init) || (ts.isPrefixUnaryExpression(init) && ts.isNumericLiteral(init.operand)));
+  };
+  const isString = (d: ts.VariableDeclaration): boolean => {
+    if (d.type) return d.type.kind === ts.SyntaxKind.StringKeyword;
+    const init = d.initializer;
+    return !!init && (ts.isStringLiteral(init) || ts.isNoSubstitutionTemplateLiteral(init) || ts.isTemplateExpression(init));
+  };
+
+  /** True when evaluating 'expr' reads the flow variable 'name'. */
+  const reads = (expr: ts.Node, name: string, depth = 0): boolean => {
+    const lowerName = name.toLowerCase();
+    let found = false;
+    const visit = (node: ts.Node): void => {
+      if (found) return;
+      if (ts.isIdentifier(node)) {
+        const p = node.parent;
+        const isName =
+          (ts.isPropertyAccessExpression(p) && p.name === node) ||
+          (ts.isPropertyAssignment(p) && p.name === node) ||
+          ts.isShorthandPropertyAssignment(p) ||
+          // '...x' in an array literal compiles to the text "...x", not to a read (DSL028/DSL029)
+          ts.isSpreadElement(p);
+        if (isName) return;
+        if (node.text === name) found = true;
+        else if (depth < 5 && aliases.has(node.text)) found = reads(aliases.get(node.text)!, name, depth + 1);
+        return;
+      }
+      if (ts.isCallExpression(node)) {
+        const method = ctxMethodName(node);
+        const arg = node.arguments[0];
+        if (method === 'variables' && arg && (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg))) {
+          if (arg.text.toLowerCase() === lowerName) found = true;
+          return;
+        }
+        if (method === 'eval' && arg) {
+          const text = ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg) ? arg.text : undefined;
+          if (text !== undefined && expressionReadsVariable(text, lowerName)) found = true;
+          if (text !== undefined) return;
+        }
+        // x.concat(v): DSL029
+        if (
+          ts.isPropertyAccessExpression(node.expression) &&
+          node.expression.name.text === 'concat' &&
+          ts.isIdentifier(node.expression.expression) &&
+          node.expression.expression.text === name
+        ) {
+          node.arguments.forEach(visit);
+          return;
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(expr);
+    return found;
+  };
+
+  const report = (node: ts.Node, name: string, fix: string): void => {
+    diagnostics.push({
+      code: DiagnosticCodes.DSL054.code,
+      severity: DiagnosticCodes.DSL054.severity,
+      message: DiagnosticCodes.DSL054.format(name, fix),
+      range: {
+        start: getPositionFromOffset(sourceFile, node.getStart(sourceFile)),
+        end: getPositionFromOffset(sourceFile, node.getEnd()),
+      },
+      source: 'flowforger',
+    });
+  };
+
+  const viaCompose = (name: string, use: string): string =>
+    "Compute the value in a compose first and " + use + " its output: await ctx.compose('New_" + name + "', <value>); then ctx.outputs('New_" + name + "'). " +
+    'In a loop, make the loop sequential (@runtimeConfig {"concurrency":{"repetitions":1}}).';
+
+  function visit(node: ts.Node): void {
+    if (ts.isBinaryExpression(node) && ASSIGNMENT_OPERATORS.has(node.operatorToken.kind) && ts.isIdentifier(node.left)) {
+      const name = node.left.text;
+      const decl = variables.get(name);
+      if (decl) {
+        const op = node.operatorToken.kind;
+        let value: ts.Expression = node.right;
+        let kind: 'set' | 'add' | 'append' = op === ts.SyntaxKind.EqualsToken ? 'set' : 'add';
+        if (op === ts.SyntaxKind.PlusEqualsToken && isString(decl)) kind = 'append';
+        const right = outermostUnwrapped(node.right);
+        if (op === ts.SyntaxKind.EqualsToken && ts.isBinaryExpression(right) && ts.isIdentifier(right.left) && right.left.text === name) {
+          // The transformer turns 'x = x + n' (numbers) and 'x = x - n' into Increment / Decrement by n.
+          const plus = right.operatorToken.kind === ts.SyntaxKind.PlusToken;
+          const minus = right.operatorToken.kind === ts.SyntaxKind.MinusToken;
+          if (minus || (plus && isNumeric(decl))) {
+            value = right.right;
+            kind = 'add';
+          } else if (plus && !isString(decl)) {
+            // the type is not known here: the IR check decides
+            value = right.right;
+            kind = 'add';
+          }
+        }
+        if (reads(value, name)) {
+          const stringConcat =
+            kind === 'set' && isString(decl) && ts.isBinaryExpression(right) && right.operatorToken.kind === ts.SyntaxKind.PlusToken &&
+            ts.isIdentifier(right.left) && right.left.text === name && !reads(right.right, name);
+          const fix = stringConcat
+            ? "To append text, write '" + name + " += <text>' (Append to string variable)."
+            : kind === 'set'
+              ? viaCompose(name, 'assign') + " To add one item to an array, use '" + name + ".push(item)'."
+              : viaCompose(name, kind === 'append' ? 'append' : 'use');
+          report(node, name, fix);
+        }
+      }
+    }
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      node.expression.name.text === 'push' &&
+      ts.isIdentifier(node.expression.expression) &&
+      variables.has(node.expression.expression.text) &&
+      node.arguments.length > 0
+    ) {
+      const name = node.expression.expression.text;
+      if (reads(node.arguments[0], name)) report(node, name, viaCompose(name, 'push'));
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(actionMethod.body);
+  return diagnostics;
+}
+
+/** 'expr' without the parentheses and casts around it. */
+function outermostUnwrapped(expr: ts.Expression): ts.Expression {
+  let e = expr;
+  while (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e) || ts.isTypeAssertionExpression(e)) {
+    e = e.expression;
+  }
+  return e;
+}
+

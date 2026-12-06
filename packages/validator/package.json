@@ -44,7 +44,8 @@
   },
   "dependencies": {
     "@flowforger/ir": "^0.1.0",
-    "@flowforger/expressions": "^0.1.0"
+    "@flowforger/expressions": "^0.1.0",
+    "@flowforger/connectors-shared": "^0.1.0"
   },
   "devDependencies": {
     "tsx": "^4.21.0"

@@ -233,18 +233,53 @@ describe('SharePointConnector lookup/person expansion', () => {
     });
   });
 
-  it('only expands ref fields present in a user-supplied $select', async () => {
+  // The cloud operation defines dataset, table, $filter, $orderby, $top, folderPath,
+  // viewScopeOption and view. Power Automate refuses to save a flow passing anything else
+  // (WorkflowOperationParametersExtraParameter), so the local connector refuses it too.
+  for (const [operation, params, cloudName] of [
+    ['GetItems', { $select: 'Title,Project' }, '$select'],
+    ['GetItems', { select: 'Title,Project' }, '$select'],
+    ['GetItems', { $expand: 'Project' }, '$expand'],
+    ['GetItems', { $skip: 10 }, '$skip'],
+    ['GetItems', { $select: null }, '$select'],
+    ['GetFileItems', { $select: 'Title' }, '$select'],
+    ['GetFilesPropertiesOnly', { expand: 'File' }, '$expand'],
+    ['GetFilesPropertiesOnly', { includeNestedItems: false }, 'includeNestedItems'],
+    ['GetFilesPropertiesOnly', { 'parameters/folderPath': '/Shared Documents' }, 'parameters'],
+  ] as const) {
+    it(`${operation} refuses ${Object.keys(params)[0]}: the cloud operation does not define it`, async () => {
+      routes = [
+        { match: '/fields?', body: refFieldsResponse },
+        { match: '/items', body: { value: [] } },
+      ];
+
+      await assert.rejects(
+        () => connector.invoke(operation, { dataset: SITE, table: LIST, ...params }, ctx),
+        (err: Error) => {
+          assert.ok(err.message.includes(`does not contain a definition for parameter '${cloudName}'`), err.message);
+          assert.ok(err.message.includes('dataset, table, $filter, $orderby, $top, folderPath, viewScopeOption, view'), err.message);
+          return true;
+        },
+      );
+      assert.equal(fetchCalls.length, 0, 'nothing is sent to SharePoint');
+    });
+  }
+
+  it('GetItems accepts every parameter the cloud operation defines', async () => {
     routes = [
       { match: '/fields?', body: refFieldsResponse },
       { match: '/items', body: { value: [] } },
     ];
 
-    await connector.invoke('GetItems', { dataset: SITE, table: LIST, $select: 'Title,Project' }, ctx);
+    await connector.invoke(
+      'GetItems',
+      { dataset: SITE, table: LIST, $filter: "Title eq 'x'", $orderby: 'Title', $top: 5, viewScopeOption: 'Default', view: '00000000-0000-0000-0000-000000000001' },
+      ctx,
+    );
 
     const itemsUrl = decodeURIComponent(fetchCalls.find((c) => c.url.includes('/items'))!.url);
-    assert.ok(itemsUrl.includes('$expand=Project'));
-    assert.ok(!itemsUrl.includes('Author/'));
-    assert.ok(!itemsUrl.includes('Approvers'));
+    // The connector's own $select/$expand for lookup and person columns are still built.
+    assert.ok(itemsUrl.includes('$expand=Project,Approvers,Author'), itemsUrl);
   });
 
   it('falls back to a raw query when every expanded query fails, still wrapping choices', async () => {
@@ -455,13 +490,7 @@ describe('SharePointConnector cloud operationId aliases', () => {
       inputs: { dataset: SITE, table: LIST, id: 3 },
       expectUrl: `lists(guid'${LIST}')/items(3)/AttachmentFiles`,
     },
-    // "Stop sharing" — the maker-portal id for StopSharing; addressed via
-    // GetFileById, so id must normalize to itemId here too, not fileId.
-    {
-      op: 'UnshareItem',
-      inputs: { dataset: SITE, id: 5 },
-      expectUrl: `GetFileById('5')/ListItemAllFields/UnshareLink`,
-    },
+    // ("Stop sharing" and the other sharing operations: sharing-approval.test.ts.)
     // Check in/out address the library item (table + id), as the cloud does (sp-checkout.ff.ts).
     {
       op: 'DiscardFileCheckOut',
@@ -472,6 +501,12 @@ describe('SharePointConnector cloud operationId aliases', () => {
       op: 'CheckInFile',
       inputs: { dataset: SITE, table: LIST, id: 4, 'parameter/comment': 'done', 'parameter/checkinType': 0 },
       expectUrl: `lists(guid'${LIST}')/items(4)/File/CheckIn(comment=@c,checkintype=0)?@c='done'`,
+    },
+    {
+      // the short spellings, which the emitter writes as parameter/comment and parameter/checkinType
+      op: 'CheckInFile',
+      inputs: { dataset: SITE, table: LIST, id: 4, comment: 'done', checkinType: 2 },
+      expectUrl: `lists(guid'${LIST}')/items(4)/File/CheckIn(comment=@c,checkintype=2)?@c='done'`,
     },
   ];
 
@@ -553,6 +588,18 @@ describe('SharePointConnector attachments and folders (cloud shapes)', () => {
     assert.equal(outputs.body.message, 'The specified name is already in use.');
     assert.deepEqual(outputs.body.errors, ['-2130575257', 'Microsoft.SharePoint.SPException']);
     assert.ok(outputs.body.source.endsWith(`AddUsingPath(decodedUrl=@f)?@f='a.txt'`));
+  });
+
+  it('reads the flat copy spellings like the parameters/ keys the emitter writes for them', async () => {
+    routes = [
+      { match: "GetFileByServerRelativeUrl('/sites/test/Docs/a.txt')?$select=Name", body: { Name: 'a.txt', ServerRelativeUrl: '/sites/test/Docs/a.txt' } },
+      { match: 'Exists', body: { Exists: true } },
+    ];
+    const err: any = await connector
+      .invoke('CopyFileAsync', { dataset: SITE, sourceFileId: '%252fDocs%252fa.txt', destinationFolderPath: '/Target', 'parameters/nameConflictBehavior': 0 }, ctx)
+      .catch((e) => e);
+    // It got as far as the name-conflict check: the source and destination were understood.
+    assert.equal(err.message, "A file or folder with the name 'a.txt' already exists at the destination.");
   });
 
   it('fails a copy with "fail on conflict" with the cloud message when the name is taken', async () => {
@@ -1113,7 +1160,7 @@ describe('SharePointConnector GetFilesPropertiesOnly folder scoping', () => {
 
     const result: any = await connector.invoke(
       'GetFilesPropertiesOnly',
-      { dataset: SITE, table: LIST, 'parameters/folderPath': '/sites/test/Shared Documents/Projects' },
+      { dataset: SITE, table: LIST, folderPath: '/sites/test/Shared Documents/Projects' },
       ctx
     );
 
@@ -1144,14 +1191,14 @@ describe('SharePointConnector GetFilesPropertiesOnly folder scoping', () => {
     ];
     await connector.invoke(
       'GetFilesPropertiesOnly',
-      { dataset: SITE, table: LIST, 'parameters/folderPath': 'Shared Documents/Projects' },
+      { dataset: SITE, table: LIST, folderPath: 'Shared Documents/Projects' },
       ctx
     );
     const call = calls.find((c) => c.url.includes('/GetItems'))!;
     assert.equal(call.body.query.FolderServerRelativeUrl, '/sites/test/Shared Documents/Projects');
   });
 
-  it('includeNestedItems=false scopes the view to direct children only', async () => {
+  it("viewScopeOption 'Default' scopes the view to direct children only", async () => {
     routes = [
       { match: '/fields?', body: fieldsResponse },
       { match: '/GetItems', body: { value: [] } },
@@ -1161,8 +1208,8 @@ describe('SharePointConnector GetFilesPropertiesOnly folder scoping', () => {
       {
         dataset: SITE,
         table: LIST,
-        'parameters/folderPath': '/sites/test/Shared Documents/Projects',
-        'parameters/includeNestedItems': false,
+        folderPath: '/sites/test/Shared Documents/Projects',
+        viewScopeOption: 'Default',
       },
       ctx
     );
@@ -1180,8 +1227,8 @@ describe('SharePointConnector GetFilesPropertiesOnly folder scoping', () => {
       {
         dataset: SITE,
         table: LIST,
-        'parameters/folderPath': '/sites/test/Shared Documents/Projects',
-        'parameters/$filter': "Title eq 'x'",
+        folderPath: '/sites/test/Shared Documents/Projects',
+        $filter: "Title eq 'x'",
       },
       ctx
     );

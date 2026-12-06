@@ -1,6 +1,7 @@
 import type { FlowIR, Node } from '@flowforger/ir';
 import { invalidActionNameParts } from '@flowforger/ir';
 import { tryParseExpression, parseTemplateStrict, type ExprNode } from '@flowforger/expressions';
+import { findUndefinedCloudParameters, undefinedCloudParameterMessage } from '@flowforger/connectors-shared';
 import type { ValidationIssue } from './index.js';
 
 /**
@@ -104,8 +105,11 @@ interface Rec {
   targets?: string;
   /** OpenApiConnection connectionName (Logic Apps JSON only). */
   connectionName?: string;
-  /** A connector action's connector (`dataverse`, `sharepoint`, ...), operation id and parameters. */
-  connector?: { name: string; operation: string; params?: Record<string, unknown> };
+  /**
+   * A connector action's connector (`dataverse`, `sharepoint`, ...), operation id and parameters.
+   * `emitted`: the names are the cloud's own (Logic Apps JSON), not local names the emitter rewrites.
+   */
+  connector?: { name: string; operation: string; params?: Record<string, unknown>; emitted?: boolean };
   /** An If's condition as text (the IR expression string, or the Logic Apps expression object serialized). */
   conditionText?: string;
   /** Select / Filter array / Table: item() refers to the current element of `from`, no loop needed. */
@@ -542,6 +546,16 @@ function runRules(m: Model): ValidationIssue[] {
           }
         } else if (fn === 'variables') {
           const target = stringArg(call);
+          // Set / Append / Increment / Decrement variable may not read the variable they change,
+          // however deep in the value (conformance/save-rules/structure.mjs, the self-* cases).
+          // Initialize variable is not checked by the cloud.
+          if (target !== undefined && t.rec?.targets !== undefined && lower(t.rec.targets) === lower(target)) {
+            const rec = t.rec;
+            once(`self:${lower(target)}`, () => err('VARIABLE_SELF_REFERENCE',
+              `'${rec.name}' updates variable '${rec.targets}' with a value that reads variables('${target}'). Power Automate rejects the flow on save ` +
+              `("Self reference is not supported when updating the value of variable '${rec.targets}'"; names are case-insensitive). ` +
+              selfReferenceFix(rec), path));
+          }
           if (target !== undefined && !definedVars.has(lower(target))) {
             once(`var:${target}`, () => err('VARIABLE_UNDEFINED',
               `'${t.name}' references variables('${target}'), but no InitializeVariable action defines it. ` +
@@ -552,7 +566,35 @@ function runRules(m: Model): ValidationIssue[] {
     }
   }
 
+  // --- connector parameters ----------------------------------------------------------------------
+  // A parameter the cloud operation does not define ("WorkflowOperationParametersExtraParameter").
+  // Only operations with a known parameter list are checked (@flowforger/connectors-shared,
+  // cloud-operations.ts); a legacy ApiConnection action addresses its operation by path instead.
+  for (const r of m.recs) {
+    const c = r.connector;
+    if (!c?.params || '__legacyApiConnection' in c.params) continue;
+    const checked = findUndefinedCloudParameters(c.name, c.operation, Object.keys(c.params), { emitted: c.emitted });
+    for (const p of checked?.undefined ?? []) {
+      err('CONNECTOR_PARAM_UNDEFINED', `Action '${r.name}': ${undefinedCloudParameterMessage(checked!.operation, p)}`, r.path);
+    }
+  }
+
   return issues;
+}
+
+/** How to rewrite a variable action that reads its own variable. */
+function selfReferenceFix(rec: Rec): string {
+  switch (rec.kind) {
+    case 'incrementvariable':
+    case 'decrementvariable':
+      return `Compute the amount in a Compose action first and pass its output: @outputs('<Compose>').`;
+    case 'appendtoarrayvariable':
+    case 'appendtostringvariable':
+      return `Compute the value to append in a Compose action first and append its output: @outputs('<Compose>').`;
+    default:
+      return `Compute the new value in a Compose action first, then set the variable to its output: Compose '@union(variables('${rec.targets}'), …)', then value '@outputs('<Compose>')'. ` +
+        `To add one item to an array use Append to array variable (x.push(item) in the DSL); in a loop, make it sequential (repetitions: 1).`;
+  }
 }
 
 /**
@@ -1176,6 +1218,7 @@ function laModel(def: any, definition: any): Model {
             name: laConnectorName(apiId),
             operation: operationId,
             params: action.inputs?.parameters && typeof action.inputs.parameters === 'object' ? action.inputs.parameters : undefined,
+            emitted: true,
           };
         }
       }

@@ -222,19 +222,28 @@ const SP_ODATA_PARAM_ALIASES: Record<string, string> = {
   expand: '$expand',
 };
 
+// The copy/move operations carry everything but `dataset` under `parameters/`. The cloud refuses
+// the flat spellings (measured: "does not contain a definition for parameter 'sourceFileId'",
+// conformance/save-rules/connector-params-open.mjs), so those are prefixed too.
 const SP_FILE_TRANSFER_PARAM_ALIASES: Record<string, string> = {
   fileId: 'parameters/sourceFileId',
   id: 'parameters/sourceFileId',
+  sourceFileId: 'parameters/sourceFileId',
   destSiteUrl: 'parameters/destinationDataset',
+  destinationDataset: 'parameters/destinationDataset',
   destFolderPath: 'parameters/destinationFolderPath',
+  destinationFolderPath: 'parameters/destinationFolderPath',
   nameConflictBehavior: 'parameters/nameConflictBehavior',
 };
 
 const SP_FOLDER_TRANSFER_PARAM_ALIASES: Record<string, string> = {
   folderId: 'parameters/sourceFolderId',
   id: 'parameters/sourceFolderId',
+  sourceFolderId: 'parameters/sourceFolderId',
   destSiteUrl: 'parameters/destinationDataset',
+  destinationDataset: 'parameters/destinationDataset',
   destFolderPath: 'parameters/destinationFolderPath',
+  destinationFolderPath: 'parameters/destinationFolderPath',
   nameConflictBehavior: 'parameters/nameConflictBehavior',
 };
 
@@ -251,6 +260,7 @@ const SP_PARAM_ALIASES: Record<string, Record<string, string>> = {
   GetItemChanges: { itemId: 'id' },
   // File/folder-addressed operations also collapse onto `id`.
   GetFileContent: { fileId: 'id' },
+  GetFileMetadata: { fileId: 'id' },
   DeleteFile: { fileId: 'id' },
   UpdateFile: { fileId: 'id', content: 'body' },
   ListFolder: { folderId: 'id' },
@@ -261,13 +271,27 @@ const SP_PARAM_ALIASES: Record<string, Record<string, string>> = {
   CreateNewFolder: { folderPath: 'parameters/path', path: 'parameters/path' },
   // Attachments keep `itemId` but rename the payload pair.
   CreateAttachment: { fileName: 'displayName', name: 'displayName', content: 'body' },
-  CreateSharingLink: { itemId: 'id', linkType: 'permission/type', scope: 'permission/scope' },
-  // Note the singular `parameter/` prefix — GrantAccess is the odd one out.
+  CreateSharingLink: {
+    itemId: 'id',
+    linkType: 'permission/type',
+    scope: 'permission/scope',
+    expirationDateTime: 'permission/expirationDateTime',
+  },
+  SetApprovalStatus: { itemId: 'id' },
+  // Note the singular `parameter/` prefix — GrantAccess and CheckInFile are the odd ones out.
   GrantAccess: {
     itemId: 'id',
     recipients: 'parameter/recipients',
     roleValue: 'parameter/roleValue',
     sendEmail: 'parameter/sendEmail',
+    emailBody: 'parameter/emailBody',
+  },
+  // Check in addresses the file by its library item (table + id); only the comment and the
+  // check-in type have a local spelling to rename.
+  CheckInFile: {
+    comment: 'parameter/comment',
+    checkInType: 'parameter/checkinType',
+    checkinType: 'parameter/checkinType',
   },
   HttpRequest: {
     method: 'parameters/method',
@@ -280,6 +304,15 @@ const SP_PARAM_ALIASES: Record<string, Record<string, string>> = {
   CopyFolderAsync: SP_FOLDER_TRANSFER_PARAM_ALIASES,
   MoveFolderAsync: SP_FOLDER_TRANSFER_PARAM_ALIASES,
 };
+
+/**
+ * How the parameters of a SharePoint cloud operation are renamed at emit time (local name →
+ * cloud key). The cloud parameter catalog in @flowforger/connectors-shared repeats these for
+ * the operations it lists; `__tests__/cloud-operations.test.ts` keeps the two equal.
+ */
+export function sharePointParameterAliases(operationId: string): Record<string, string> {
+  return { ...SP_COMMON_PARAM_ALIASES, ...(SP_PARAM_ALIASES[operationId] || {}) };
+}
 
 // Browser-compatible UUID generation
 function randomUUID(): string {
@@ -758,7 +791,7 @@ function denormalizeSpParams(operation: string, params: any): any {
   // Rename DSL parameter names to the keys the cloud connector validates against.
   // Renames are dropped rather than duplicated: the cloud connector rejects keys
   // outside its swagger, so leaving e.g. both `listId` and `table` is not safe.
-  const aliases = { ...SP_COMMON_PARAM_ALIASES, ...(SP_PARAM_ALIASES[operation] || {}) };
+  const aliases = sharePointParameterAliases(operation);
   for (const [from, to] of Object.entries(aliases)) {
     if (!(from in p)) continue;
     // An explicitly-supplied Power Automate key always wins over the alias.

@@ -68,7 +68,6 @@ const rows: Array<[string, unknown]> = [
   [`@and(true, true, false)`, false],
   [`@or(false, true)`, true],
   [`@not(true)`, false],
-  [`@not(@equals(1, 2))`, true], // redundant nested @ from older transformer output
 
   [`@if(equals(1, 1), 'y', 'n')`, 'y'],
   [`@coalesce(null, 'x')`, 'x'],
@@ -190,6 +189,9 @@ const failing: Array<[string, RegExp]> = [
   [`@appsetting('x')`, /The template function 'appsetting' is not expected at this location/],
   [`@add(1)`, /the seccond summand as the second parameter\. The function was invoked with '1' parameter\(s\)/],
   [`@trigger(1)`, /The template language function 'trigger' must not have any parameters\./],
+  // an '@' inside an expression: the cloud refuses to save it; only an If condition may start an
+  // operand with one (nested-at.test.ts)
+  [`@not(@equals(1, 2))`, /the string character '@' at position '4' is not expected/],
 ];
 
 const shapes: Array<[string, (v: any) => boolean]> = [

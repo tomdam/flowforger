@@ -125,6 +125,36 @@ describe('runPush — create path', () => {
     });
   });
 
+  it('cuts the record description of a created flow to 1024 characters and warns', async () => {
+    // Measured (conformance/save-rules/flow-description.cloud.json): a workflow row created with a
+    // longer description never activates, while the definition may keep the whole text.
+    const rec = makeClient();
+    const long = 'a'.repeat(2604);
+    await runPush(rec.client, input({ description: long }), (m) => rec.logs.push(m));
+
+    const sent = (rec.created[0].payload as { description: string }).description;
+    assert.equal(sent.length, 1024);
+    assert.equal(sent, 'a'.repeat(1023) + '…');
+    assert.equal(rec.created[0].payload.clientdata, '{"definition":1}');
+    assert.ok(rec.logs.some((l) => l.startsWith('WARNING: The flow description is 2604 characters; Power Automate allows 1024.')));
+  });
+
+  it('a 1024-character description is created as is, without a warning', async () => {
+    const rec = makeClient();
+    await runPush(rec.client, input({ description: 'a'.repeat(1024) }), (m) => rec.logs.push(m));
+
+    assert.equal((rec.created[0].payload as { description: string }).description, 'a'.repeat(1024));
+    assert.ok(!rec.logs.some((l) => l.includes('WARNING')));
+  });
+
+  it('warns about a description over 1024 characters when updating too', async () => {
+    const rec = makeClient();
+    await runPush(rec.client, input({ explicitId: EXISTING_ID, description: 'a'.repeat(1025) }), (m) => rec.logs.push(m));
+
+    assert.deepEqual(rec.patched, [{ id: EXISTING_ID, clientdata: '{"definition":1}' }]);
+    assert.ok(rec.logs.some((l) => l.startsWith('WARNING: The flow description is 1025 characters')));
+  });
+
   it('omits description from the createFlow payload when none was given', async () => {
     const rec = makeClient();
     await runPush(rec.client, input());

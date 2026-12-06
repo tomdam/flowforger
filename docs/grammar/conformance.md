@@ -217,6 +217,12 @@ full text preserved in the action's metadata under `flowforgerDescription`, and
 `parseLogicAppsToIR` restores it on pull — so long comments (including commented-out code)
 round-trip through the cloud intact.
 
+The **flow description** (class JSDoc or `@Flow({ description })`) has no such overflow and is
+limited to **1024 characters** (measured by `conformance/harness/flow-description-probe.mjs`: the
+limit is on the workflow row's `description` column). A longer one deploys as written, but the
+Power Automate designer then refuses to save the flow ("The workflow description exceeded the
+length limit: maximum '1024'"). Warned by `DSL055` / `FLOW_DESCRIPTION_LENGTH`.
+
 - Structural tags (`@action`, `@type`, `@runAfter`, `@limit`, `@metadata`, …) are stripped and
   are **not** part of the description.
 - A plain comment placed above a `/** @action … */` block is folded into the description.
@@ -238,10 +244,10 @@ must remain an array/object/number (foreach sources, array-variable assignments,
 
 ```ts
 await ctx.compose('AllItems', ctx.union(a, b));                    // ✅ array preserved
-myArray = ctx.eval(`@union(variables('myArray'), createArray(x))`); // ✅ array preserved
+allIds = ctx.eval(`@union(outputs('Ids_A'), outputs('Ids_B'))`);   // ✅ array preserved
 
 await ctx.compose('AllItems', ctx.braced(ctx.union(a, b)));        // ❌ stringified
-myArray = ctx.eval(`@{union(...)}`);                               // ❌ stringified
+allIds = ctx.eval(`@{union(...)}`);                                // ❌ stringified
 ```
 
 Use `@{...}` / `ctx.braced()` **only** for intentional string output (display strings, URI parts).
@@ -541,6 +547,90 @@ licenses and up to 100,000 with a premium plan. Above the owner's limit the desi
 
 ---
 
+## R22 — Pass only the parameters the cloud operation defines 🔴
+
+A connector action may carry only the parameters its cloud operation defines. Power Automate
+refuses the flow on save otherwise: `WorkflowOperationParametersExtraParameter`, "The API
+operation does not contain a definition for parameter '$select'". SharePoint `GetItems` and
+`GetFileItems` define `dataset`, `table`, `$filter`, `$orderby`, `$top`, `folderPath`,
+`viewScopeOption` and `view`: no `$select`, `$expand` or `$skip`. A nested `parameters: { ... }`
+object compiles to `parameters/<name>` keys and fails the same way.
+
+Dataverse `ListRecords` has no `$skip`, `$apply` or `$count`, and no un-prefixed spellings (`select`,
+`filter`, `top`, ...). Outlook `SendEmailV2` and `SharedMailboxSendEmailV2` have no
+`emailMessage/IsHtml`. Names match without regard to case (`$Top` is accepted).
+
+*Origin:* measured in `conformance/save-rules/connector-params.mjs` (Dec 2026): every accepted and
+every refused name was saved against the cloud. Microsoft's
+[connector reference](https://learn.microsoft.com/en-us/connectors/connector-reference/) is not
+the whole definition (Dataverse `ListRecords` accepts `accept`, which its table omits).
+*Enforced by:* `DSL052` in `@flowforger/dsl-language-service`; `CONNECTOR_PARAM_UNDEFINED` in
+`@flowforger/validator` (IR and Logic Apps JSON); the local SharePoint, Dataverse and Outlook
+connectors refuse the same parameters at run time. Only operations listed in `@flowforger/connectors-shared`
+(`cloud-operations.ts`) are checked.
+
+---
+
+## R23 — `ctx.eval('@…')` is a whole value, never part of another expression 🔴
+
+`ctx.eval()` returns its text as written, `@` included. As a whole value (an action input, an
+assigned value, an object property, an `if` condition, a loop source) that is right. Inside a
+template literal, a typed helper, an operand of `+`, `!`, `? :` or `??`, the `@` lands inside the
+compiled expression, and Power Automate refuses the flow on save: "The template language
+expression '@if(...)' is not valid: the string character '@' at position '0' is not expected."
+An `@` starts an expression and is never part of one: it is refused before an argument, before an
+index, and anywhere inside `@{...}` (also `@{@'a'}`, `@{@1}`, `@{@@f()}` and `@{ @f()}`). Inside a
+string literal it is text. `@@{` is an escaped `@{` and stays text whatever follows it.
+
+```ts
+await ctx.compose('T', `Names: ${ctx.eval(`@join(outputs('Items'), ', ')`)}`);   // ❌ "Names: @{@join(...)}"
+await ctx.compose('T', ctx.concat('n=', ctx.eval(`@length(outputs('Items'))`)));  // ❌ "@concat('n=', @length(...))"
+await ctx.compose('T', ctx.eval(`@outputs('Items')`)?.[0]);                      // ❌ "@@outputs('Items')?[0]": saved as text
+await ctx.compose('T', `Names: ${ctx.outputs('Items').join(', ')}`);               // ✅ "Names: @{join(outputs('Items'),', ')}"
+```
+
+A property access on `ctx.eval('@…')` compiles to `@@…`, the escape for literal text: the cloud
+saves it and the value is never evaluated. In an `if` condition the emitter deploys the operands
+of `&&`, `||`, `!` and the comparisons as separate values, so `if (ctx.eval('@length(x)') > 1)` is
+valid; an Until condition is deployed as written. `ctx.join(name, from, joinWith)` is the Join
+action; the expression form is `arr.join(sep)`.
+
+*Origin:* measured in `conformance/save-rules/expressions.mjs` (the `at-*` cases, Dec 2026).
+*Enforced by:* `DSL053` (error) and `DSL033` (an `@` inside the eval text) in
+`@flowforger/dsl-language-service`; `EXPR_NESTED_AT` (error) in `@flowforger/validator` for IR and
+Logic Apps JSON; the engine fails the action with the cloud's message (`strayAtSigns` in
+`@flowforger/expressions`). The transformer does not rewrite the text: `ctx.eval` stays "as written".
+
+---
+
+## R24 — A variable update never reads the variable it changes 🔴
+
+Set, Append to array, Append to string, Increment and Decrement variable are refused on save when
+their value reads the same variable: "Self reference is not supported when updating the value of
+variable 'acc'." The reference counts at any depth of the value (an object property, an array
+element, an index, `@{...}` text), and variable names ignore case. Initialize variable is not
+checked. A string literal that merely spells `variables('acc')` is fine.
+
+```ts
+acc = ctx.union(acc, ctx.outputs('Items'));                       // ❌ Set_acc reads acc
+acc = ctx.eval(`@union(variables('acc'), outputs('Items'))`);     // ❌ the same
+acc.push(ctx.length(acc));                                        // ❌ Append is checked too
+s = s + 'x';                                                      // ❌ a Set on a string; write s += 'x'
+
+await ctx.compose('Merged_acc', ctx.union(acc, ctx.outputs('Items')));
+acc = ctx.outputs('Merged_acc');                                  // ✅ compose, then assign its output
+acc.push(ctx.outputs('Item'));                                    // ✅ one item
+n = n + 1;  n += 2;  n++;                                         // ✅ Increment by a value that does not read n
+```
+
+In a `for...of` the compose-then-assign pair needs a sequential loop (R18).
+
+*Origin:* measured in `conformance/save-rules/structure.mjs` (the `self-*` cases, Dec 2026).
+*Enforced by:* `DSL054` (error) in `@flowforger/dsl-language-service`; `VARIABLE_SELF_REFERENCE`
+(error) in `@flowforger/validator` for IR and Logic Apps JSON.
+
+---
+
 ### Quick reference
 
 | Rule | Summary | Severity |
@@ -553,7 +643,7 @@ licenses and up to 100,000 with a premium plan. Above the owner's limit the desi
 | R6 | Try/Catch needs a Finally (or explicit `@runAfter`) | 🔴 |
 | R7 | `&&`/`||` not top-level `ctx.and()`/`ctx.or()` | 🔴 |
 | R8 | Append arrays with `.push()` only | 🟠 |
-| R9 | Action/trigger descriptions over 256 chars overflow into metadata (no limit for authors; flow description unlimited) | 🔴 |
+| R9 | Action/trigger descriptions over 256 chars overflow into metadata (no limit for authors; flow description at most 1024, DSL055) | 🔴 |
 | R10 | No `@{...}` around array/object/number values | 🟠 |
 | R11 | Exactly one trigger + one action method | 🔴 |
 | R12 | `body()` for HTTP/connector/child-flow, `outputs()` for Compose | 🟠 |
@@ -566,3 +656,6 @@ licenses and up to 100,000 with a premium plan. Above the owner's limit the desi
 | R19 | Read only actions on the `@runAfter` path (no parallel branch, other `if` branch or enclosing block) | 🔴 |
 | R20 | A non-object Select map is one expression (`ctx.concat(...)`, not a template literal) | 🟠 |
 | R21 | Pagination `minimumItemCount` at most 5,000 (100,000 with a premium plan) | 🟠 |
+| R22 | Only parameters the cloud operation defines (no `$select`/`$expand`/`$skip` on SharePoint `GetItems`/`GetFileItems`; no `$skip`/`$apply`/`$count` on Dataverse `ListRecords`) | 🔴 |
+| R23 | `ctx.eval('@…')` only as a whole value: never in a template literal, a typed helper or an operand (an `@` inside an expression is refused) | 🔴 |
+| R24 | A variable update never reads its own variable (compose first, then assign its output) | 🔴 |

@@ -494,9 +494,10 @@ export const sharePointMetadata: ConnectorMetadata = connector(
         examples: [
           `ctx.connectors.sharepoint.CreateSharingLink('ShareReport', {
   dataset: 'https://tenant.sharepoint.com/sites/mysite',
-  id: 'file-guid-here',
-  linkType: 'view',
-  scope: 'organization'
+  table: 'library-guid-here',
+  id: 42,
+  'permission/type': 'view',
+  'permission/scope': 'organization'
 });`,
         ],
       }
@@ -529,7 +530,7 @@ export const sharePointMetadata: ConnectorMetadata = connector(
     // ============= Approval Operations =============
     operation(
       'SetContentApprovalStatus',
-      'Set the approval status of an item.',
+      'Set the content approval status of an item (cloud id SetApprovalStatus): approvalAction Approve, Reject or Submit; a file also needs its current ETag as entityTag.',
       [
         param('actionName', 'string', 'Unique name for this action'),
         param('params', 'SetContentApprovalStatusParams', 'Operation parameters'),
@@ -541,23 +542,12 @@ export const sharePointMetadata: ConnectorMetadata = connector(
           `ctx.connectors.sharepoint.SetContentApprovalStatus('ApproveDocument', {
   dataset: 'https://tenant.sharepoint.com/sites/mysite',
   table: 'list-guid-here',
-  itemId: 42,
-  approvalStatus: 'Approved',
-  comments: 'Looks good!'
+  id: 42,
+  approvalAction: 'Approve',
+  comments: 'Looks good!',
+  entityTag: ctx.body('GetFileMetadata')?.['ETag']
 });`,
         ],
-      }
-    ),
-    operation(
-      'GetContentApprovalStatus',
-      'Get the approval status of an item.',
-      [
-        param('actionName', 'string', 'Unique name for this action'),
-        param('params', 'GetContentApprovalStatusParams', 'Operation parameters'),
-      ],
-      {
-        returnType: 'void',
-        category: 'Approval',
       }
     ),
 
@@ -595,7 +585,7 @@ export const sharePointMetadata: ConnectorMetadata = connector(
     // ============= User Operations =============
     operation(
       'ResolvePerson',
-      'Resolve a person by email or login name.',
+      'Find the one user a person column accepts, by email, name or claims (cloud id SearchForUser): table, entityId (the person column), searchValue.',
       [
         param('actionName', 'string', 'Unique name for this action'),
         param('params', 'ResolvePersonParams', 'Operation parameters'),
@@ -606,7 +596,9 @@ export const sharePointMetadata: ConnectorMetadata = connector(
         examples: [
           `ctx.connectors.sharepoint.ResolvePerson('GetUser', {
   dataset: 'https://tenant.sharepoint.com/sites/mysite',
-  email: 'user@tenant.com'
+  table: 'list-guid-here',
+  entityId: 'AssignedTo',
+  searchValue: 'user@tenant.com'
 });`,
         ],
       }

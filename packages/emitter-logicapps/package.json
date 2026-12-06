@@ -44,5 +44,8 @@
   },
   "dependencies": {
     "@flowforger/ir": "^0.1.0"
+  },
+  "devDependencies": {
+    "@flowforger/connectors-shared": "^0.1.0"
   }
 }

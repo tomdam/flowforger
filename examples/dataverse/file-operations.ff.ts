@@ -22,27 +22,30 @@ class DvFileOperations {
     await ctx.connectors.dataverse.GetEntityFileImageFieldContent('GetContactPhoto', {
       entityName: 'contacts',
       recordId: ctx.variables('contactId'),
-      fieldName: 'entityimage',
+      fileImageFieldName: 'entityimage',
     });
 
     await ctx.connectors.dataverse.UpdateEntityFileImageFieldContent('UploadContactPhoto', {
       entityName: 'contacts',
       recordId: ctx.variables('contactId'),
-      fieldName: 'entityimage',
-      content: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+      fileImageFieldName: 'entityimage',
+      // The content is binary: decode the base64 text
+      item: ctx.base64ToBinary('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='),
+      'x-ms-file-name': 'photo.png',
     });
 
     await ctx.connectors.dataverse.GetEntityFileImageFieldContent('GetAnnotationFile', {
       entityName: 'annotations',
       recordId: ctx.variables('annotationId'),
-      fieldName: 'documentbody',
+      fileImageFieldName: 'documentbody',
     });
 
     await ctx.connectors.dataverse.UpdateEntityFileImageFieldContent('UploadAnnotationFile', {
       entityName: 'annotations',
       recordId: ctx.variables('annotationId'),
-      fieldName: 'documentbody',
-      content: 'VGhpcyBpcyBhIHRlc3QgZmlsZSBjb250ZW50IGVuY29kZWQgaW4gYmFzZTY0',
+      fileImageFieldName: 'documentbody',
+      item: 'This is a test file content',
+      'x-ms-file-name': 'note.txt',
     });
   }
 

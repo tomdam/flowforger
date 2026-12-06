@@ -9,8 +9,8 @@ A scheduled Office 365 flow that finds the colleague threads nobody has answered
 ## How It Works
 
 1. **Recurrence trigger**: runs daily at 08:00 UTC
-2. **Get inbox emails**: `GetEmailsV2` with an OData `filter` on `receivedDateTime` for the lookback window
-3. **Filter colleagues**: `ctx.filterArray()` keeps the mails whose sender contains the colleague domain
+2. **Get inbox emails**: `GetEmailsV2` reads the newest inbox mails (the operation has no date filter parameter)
+3. **Filter colleagues**: `ctx.filterArray()` keeps the mails inside the lookback window (`receivedDateTime`) whose sender contains the colleague domain
 4. **Get sent emails**: the same read on `SentItems`
 5. **Find unreplied**: a text-mode `ctx.select()` gives the sent conversation ids as a plain array, and a second Filter array keeps the colleague mails whose `conversationId` is not in it (`contains()` on an array is a membership test)
 6. **Send summary**: `ctx.createHtmlTable()` with explicit columns, then `SendEmailV2` with the designer's `emailMessage/...` parameter names

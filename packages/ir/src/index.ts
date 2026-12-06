@@ -467,9 +467,47 @@ export function isRecurrenceTrigger(n: Node): n is RecurrenceTriggerNode {
  * map to them); the Logic Apps emitter emits a longer description as a 256-char
  * excerpt in `description` and preserves the full text in the action's metadata
  * under DESCRIPTION_OVERFLOW_METADATA_KEY, which parseLogicAppsToIR reads back.
- * The flow-level `definition.description` has no such limit.
+ * The flow-level `definition.description` has its own limit, MAX_FLOW_DESCRIPTION_LENGTH.
  */
 export const MAX_ACTION_DESCRIPTION_LENGTH = 256;
+
+/**
+ * The longest description a flow may have: "The workflow description exceeded the length limit:
+ * maximum '1024' and actual '1025'." Measured by conformance/harness/flow-description-probe.mjs
+ * (verdicts in conformance/save-rules/flow-description.cloud.json, Dec 3 2026). The limit is on
+ * the workflow row's `description` column, not on `definition.description`:
+ *
+ *   - a save that writes only clientdata keeps a longer definition description, and the flow
+ *     activates (`push` to an existing flow, the web app's Dataverse save);
+ *   - writing the column is refused over 1024, alone or together with clientdata. The designer
+ *     writes both, so it cannot save such a flow at all;
+ *   - a row can be created with a longer column, but the flow then never activates;
+ *   - a save through the Power Automate API (`flows/{id}`, the web app's cloud-only flows) is
+ *     refused when the definition's description is over 1024.
+ *
+ * So the definition's description is left as the author wrote it and reported as a warning
+ * (FLOW_DESCRIPTION_LENGTH, DSL055), and whatever FlowForger writes to the column goes through
+ * toFlowRecordDescription.
+ */
+export const MAX_FLOW_DESCRIPTION_LENGTH = 1024;
+
+/** The text of the validator's FLOW_DESCRIPTION_LENGTH and the editor's DSL055. */
+export function flowDescriptionTooLongMessage(length: number): string {
+  return `The flow description is ${length} characters; Power Automate allows ${MAX_FLOW_DESCRIPTION_LENGTH}. ` +
+    `FlowForger still deploys the flow with the whole text, but the Power Automate designer then refuses to save it ` +
+    `("The workflow description exceeded the length limit: maximum '${MAX_FLOW_DESCRIPTION_LENGTH}' and actual '${length}'"), ` +
+    `so nobody can edit the flow there until the description is shortened. ` +
+    `A flow outside a solution, which is saved through the Power Automate API, cannot be saved with it at all.`;
+}
+
+/**
+ * A flow description as it may be written to the workflow row's `description` column: the text
+ * itself up to 1024 characters, otherwise its first 1023 and "…". A row created with a longer
+ * one never activates, and an update with a longer one is refused.
+ */
+export function toFlowRecordDescription(description: string): string {
+  return toDescriptionExcerpt(description, MAX_FLOW_DESCRIPTION_LENGTH);
+}
 
 /** The limit the emitter used before it was measured (Oct 2026); flows pushed then carry 255-char excerpts. */
 const LEGACY_DESCRIPTION_EXCERPT_LENGTH = 255;

@@ -21,13 +21,32 @@ await ctx.connectors.sharepoint.GetItems('ActionName', {
   dataset: 'https://contoso.sharepoint.com/sites/MySite',
   table: '{list-guid}',
   '$filter': "Status eq 'Active'",
-  '$select': 'Title,Status,Created',
   '$orderby': 'Created desc',
   '$top': 100,
   folderPath: '/Documents/Subfolder',
-  viewScopeOption: 'Default'
+  viewScopeOption: 'Default',             // 'Default' = the folder's direct children; 'RecursiveAll' (the default) includes sub-folders
+  view: '{view-guid}'                     // "Limit Columns by View": only the view's columns come back
 }, 'shared_sharepointonline');
 ```
+
+**These eight are the only parameters `GetItems` and `GetFileItems` define**: `dataset`, `table`, `$filter`, `$orderby`, `$top`, `folderPath`, `viewScopeOption`, `view`. Power Automate refuses to save a flow that passes anything else:
+
+```
+Flow save failed with code 'WorkflowOperationParametersExtraParameter' and message
+'The API operation does not contain a definition for parameter '$select'.'
+```
+
+So there is **no `$select`, `$expand` or `$skip`** on these two operations (nor the local spellings `select`/`expand`/`skip`, nor `includeNestedItems` — the cloud parameter is `viewScopeOption`). `flowforger validate` reports each as an error (`DSL052` / `CONNECTOR_PARAM_UNDEFINED`), and the local connector refuses them too, so a flow cannot run locally and then fail to save. Every name here was saved against the cloud (measured Dec 2026, `conformance/save-rules/connector-params.mjs`): the eight are accepted, each of the others is refused with that error. Names match without regard to case (`$Top` is accepted).
+
+What to use instead:
+
+| You want | Use |
+|---|---|
+| Fewer columns | `view: '{view-guid}'` (a list view that shows only those columns), or `HttpRequest` with `_api/web/lists(guid'...')/items?$select=Title,Status` |
+| A related column | Nothing: lookup and person columns already come back expanded (`item?.['Category']?.['Value']`, `item?.['Author']?.['Email']`). Anything else: `HttpRequest` with `$select=...&$expand=...` |
+| More than one page | A pagination policy on the action (`@runtimeConfig {"paginationPolicy":{"minimumItemCount":5000}}`), not `$skip` |
+
+Pass these parameters flat. A nested `parameters: { folderPath: ... }` object compiles to `parameters/folderPath` and is refused the same way (`... parameter 'parameters'`).
 
 #### GetItemById
 ```typescript
@@ -43,9 +62,11 @@ await ctx.connectors.sharepoint.GetItemById('ActionName', {
 await ctx.connectors.sharepoint.PostItem('ActionName', {
   dataset: 'https://contoso.sharepoint.com/sites/MySite',
   table: '{list-guid}',
-  item: { Title: 'New Item', Status: 'Draft', DueDate: '2024-12-31' }
+  item: { Title: 'New Item', Status: { Value: 'Draft' }, DueDate: '2024-12-31' }   // Status is a choice column
 }, 'shared_sharepointonline');
 ```
+
+Power Automate checks the values under `item` against the list's own columns when the flow is saved. A choice column written as plain text (`Status: 'Draft'`) is refused: "The parameter with value '"Draft"' in path 'item/Status' with type/format 'String' is not convertible to type/format 'Object'". Use the formats in the table below. `flowforger validate` cannot see this, since only the tenant knows the list's columns.
 
 #### UpdateItem
 ```typescript
@@ -165,26 +186,26 @@ await ctx.connectors.sharepoint.MoveFileAsync('ActionName', {
 }, 'shared_sharepointonline');
 ```
 
-#### CopyFile / MoveFile (legacy — use only when you have a path, not an ID)
+#### CopyFile / MoveFile (local names of the Async operations)
 
-The non-`Async` variants are **separate, path-based operations**. They expect `sourceFilePath` (a server-relative path string), NOT `sourceFileId`. Mixing them up produces a cloud-side validation error when activating the flow:
-
-> *Invalid parameter for '<action name>'. Error: 'Source File Path' is required.*
-
-That error means the operation name you used expects a path, but you supplied an ID (or vice-versa). The fix is almost always to add the `Async` suffix.
+`CopyFile`, `MoveFile`, `CopyFolder` and `MoveFolder` are written to the deployed flow as `CopyFileAsync`, `MoveFileAsync`, `CopyFolderAsync` and `MoveFolderAsync`, so they take exactly the parameters shown above. There is **no path-based form**: `parameters/sourceFilePath` is not a parameter of any of them, and Power Automate refuses a flow that passes it. When all you have is a path, get the file's identifier first:
 
 ```typescript
-// Only use this form if you genuinely have a server-relative path string:
-await ctx.connectors.sharepoint.CopyFile('ActionName', {
+await ctx.connectors.sharepoint.GetFileMetadataByPath('Find_report', {
   dataset: 'https://contoso.sharepoint.com/sites/MySite',
-  'parameters/sourceFilePath': '/sites/MySite/Shared Documents/report.pdf',
+  path: '/Shared Documents/report.pdf'
+}, 'shared_sharepointonline');
+
+await ctx.connectors.sharepoint.CopyFileAsync('Copy_report', {
+  dataset: 'https://contoso.sharepoint.com/sites/MySite',
+  'parameters/sourceFileId': ctx.body('Find_report')?.['Id'],
   'parameters/destinationDataset': 'https://contoso.sharepoint.com/sites/OtherSite',
   'parameters/destinationFolderPath': '/Shared Documents/Archive',
   'parameters/nameConflictBehavior': 2
 }, 'shared_sharepointonline');
 ```
 
-> **General rule for connector operation variants:** Several Power Automate connector operations come in paired variants where the name encodes which key parameter shape they expect (`*ByPath` vs by-ID, `*Async` vs sync, `*V2` vs `V1`, etc.). The operation **name** and the **parameter** must agree — the cloud validator won't auto-coerce one into the other. If activation fails with "<X> is required" for a field you didn't intend to supply, the operation variant is the first thing to check, not the parameters. When the source is an ID from a trigger or list query, prefer the **`Async`** / non-`ByPath` variant; when the source is a literal server-relative path, prefer the legacy / `ByPath` variant.
+> **General rule for connector operation variants:** Several Power Automate connector operations come in paired variants where the name encodes which key parameter shape they expect (`*ByPath` vs by-ID, `*Async` vs sync, `*V2` vs `V1`, etc.). The operation **name** and the **parameter** must agree — the cloud validator won't auto-coerce one into the other. If activation fails with "<X> is required" for a field you didn't intend to supply, the operation variant is the first thing to check, not the parameters. When the source is an ID from a trigger or list query, use the non-`ByPath` variant; when it is a literal path, use the `ByPath` variant where one exists (`GetFileContentByPath`, `GetFileMetadataByPath`, `GetFolderMetadataByPath`). Copy and move have no path variant (see above).
 
 #### Fast copy/move via SharePoint REST (when latency matters)
 
@@ -292,6 +313,75 @@ await ctx.connectors.sharepoint.PatchFileItem('ActionName', {
 }, 'shared_sharepointonline');
 ```
 
+### Sharing, content approval, resolve person
+
+These address an item by its list or library (`table`) and its item ID (`id` — `ItemId` from `CreateFile`/`GetFileMetadata`, `ID` from the item operations), never by a file GUID.
+
+```typescript
+// Sharing link: view | edit, organization | anonymous (anonymous needs the tenant to allow it)
+await ctx.connectors.sharepoint.CreateSharingLink('Share_report', {
+  dataset: 'https://contoso.sharepoint.com/sites/MySite',
+  table: '{library-guid}',
+  id: ctx.body('Create_file')?.['ItemId'],
+  'permission/type': 'view',
+  'permission/scope': 'organization'
+}, 'shared_sharepointonline');
+// the URL: ctx.body('Share_report')?.['link']?.['webUrl']
+
+// Grant access: the role is a SharePoint role id — role:1073741826 can view, role:1073741827 can edit
+await ctx.connectors.sharepoint.GrantAccess('Grant_edit', {
+  dataset: 'https://contoso.sharepoint.com/sites/MySite',
+  table: '{library-guid}',
+  id: ctx.body('Create_file')?.['ItemId'],
+  'parameter/recipients': 'anna@contoso.com;ben@contoso.com',
+  'parameter/roleValue': 'role:1073741827',
+  'parameter/emailBody': 'Please review.',
+  'parameter/sendEmail': false            // recipients are notified unless this is false
+}, 'shared_sharepointonline');
+
+// Stop sharing: deletes all links and removes everyone with direct access except the owners
+await ctx.connectors.sharepoint.UnshareItem('Stop_sharing', {
+  dataset: 'https://contoso.sharepoint.com/sites/MySite',
+  table: '{library-guid}',
+  id: ctx.body('Create_file')?.['ItemId']
+}, 'shared_sharepointonline');
+
+// Resolve person: the one user a person column accepts (fails unless exactly one matches)
+await ctx.connectors.sharepoint.SearchForUser('Find_owner', {
+  dataset: 'https://contoso.sharepoint.com/sites/MySite',
+  table: '{list-guid}',
+  entityId: 'Owner',                       // the person column: internal name or id
+  searchValue: 'anna@contoso.com'          // an email, a name (or its beginning), or a claims string
+}, 'shared_sharepointonline');
+// write it to a person column: 'item/Owner/Claims': ctx.body('Find_owner')?.['Claims']
+```
+
+**Content approval.** An item of a list or library with content approval on carries `{ModerationStatus}` (`Pending`, `Approved`, `Denied`, `Draft`, `Scheduled`) and `{ModerationComment}`: read them with `GetItem`/`GetFileItem` — there is no "get approval status" operation. `SetApprovalStatus` changes the status:
+
+```typescript
+await ctx.connectors.sharepoint.GetFileMetadata('Get_etag', {
+  dataset: 'https://contoso.sharepoint.com/sites/MySite',
+  id: ctx.body('Get_document')?.['{Identifier}']
+}, 'shared_sharepointonline');
+/** @retryPolicy {"type":"none"} */
+await ctx.connectors.sharepoint.SetApprovalStatus('Approve_document', {
+  dataset: 'https://contoso.sharepoint.com/sites/MySite',
+  table: '{library-guid}',
+  id: ctx.body('Get_document')?.['ID'],
+  approvalAction: 'Approve',               // Approve | Reject | Submit
+  comments: 'Looks good',
+  entityTag: ctx.body('Get_etag')?.['ETag']   // a FILE needs its current ETag; a list item needs none
+}, 'shared_sharepointonline');
+```
+
+| Status | Approve | Reject | Submit |
+|---|---|---|---|
+| Pending | → Approved | → Denied | nothing changes |
+| Approved | nothing changes | **refused (502)** | **refused (502)** |
+| Denied | **refused (502)** | nothing changes | item → Pending; a file needs minor versions |
+
+So check `{ModerationStatus}` first (`if (... === 'Pending')`), or expect the failure. A refused action answers 502, which the cloud's default retry policy retries for minutes: hence `@retryPolicy {"type":"none"}`. Without the right `entityTag` a file answers 409.
+
 ### Custom REST API (HttpRequest)
 
 ```typescript
@@ -303,11 +393,11 @@ await ctx.connectors.sharepoint.HttpRequest('ActionName', {
     Accept: 'application/json;odata=verbose',
     'Content-Type': 'application/json'
   },
-  'parameters/body': JSON.stringify({ key: 'value' })  // For POST/PATCH
+  'parameters/body': { key: 'value' }  // For POST/PATCH: an object, or JSON text
 }, 'shared_sharepointonline');
 ```
 
-A nested `parameters: { method, uri, headers, body }` object compiles to the same `parameters/...` keys — use one form per call, not both. A body built at run time is `ctx.string(ctx.outputs('Body'))`.
+A nested `parameters: { method, uri, headers, body }` object compiles to the same `parameters/...` keys — use one form per call, not both. A body built at run time is `ctx.string(ctx.outputs('Body'))`. Don't write `JSON.stringify({ ... })` or `ctx.string({ ... })` around an object literal: it compiles to `@string({ key: 'value' })`, which is not an expression, and the save is refused (`EXPR_SYNTAX`).
 
 What the action returns (measured against the cloud):
 
@@ -334,6 +424,14 @@ await ctx.connectors.dataverse.ListRecords('ActionName', {
   '$expand': 'primarycontactid($select=fullname,emailaddress1)'
 }, 'shared_commondataserviceforapps');
 ```
+
+The query parameters are `$select`, `$filter`, `$orderby`, `$expand`, `$top`, `$skiptoken` and `fetchXml`. **There is no `$skip`, `$apply` or `$count`**, and the `$` is part of the name: `select`, `filter`, `orderby`, `expand`, `top` are not renamed. Power Automate refuses a flow that passes any of them (`WorkflowOperationParametersExtraParameter`; measured Dec 2026, `conformance/save-rules/connector-params.mjs`), `flowforger validate` reports them (`DSL052` / `CONNECTOR_PARAM_UNDEFINED`) and the local connector refuses them too.
+
+| You want | Use |
+|---|---|
+| Aggregates or grouping | `fetchXml` with `<fetch aggregate="true">` |
+| A row count | `ctx.length(ctx.body('X')?.['value'])`, or a `fetchXml` count aggregate |
+| More than one page | A pagination policy (`@runtimeConfig {"paginationPolicy":{"minimumItemCount":5000}}`); `$skiptoken` continues from a page |
 
 ### GetItem / RetrieveRecord
 ```typescript
@@ -425,10 +523,11 @@ await ctx.connectors.office365.SendEmailV2('ActionName', {
   'emailMessage/Body': '<p>HTML email body</p>',
   'emailMessage/Cc': 'cc@example.com',
   'emailMessage/Bcc': 'bcc@example.com',
-  'emailMessage/Importance': 'Normal',  // Low, Normal, High
-  'emailMessage/IsHtml': true
+  'emailMessage/Importance': 'Normal'   // Low, Normal, High
 }, 'shared_office365');
 ```
+
+The body is always HTML. **There is no `emailMessage/IsHtml`** (nor `isHtml`) on `SendEmailV2` or `SharedMailboxSendEmailV2`: Power Automate refuses a flow that passes it (`WorkflowOperationParametersExtraParameter`, measured), `flowforger validate` reports it (`DSL052` / `CONNECTOR_PARAM_UNDEFINED`) and the local connector refuses it. For plain text, write the text as HTML. Other fields: `emailMessage/ReplyTo`, `/From`, `/Sensitivity`, `/Attachments` (`[{ Name, ContentBytes }]`).
 
 ### GetEmailsV2
 ```typescript
@@ -524,7 +623,10 @@ await ctx.connectors.excelonline.DeleteRow('ActionName', {
 }, 'shared_excelonlinebusiness');
 ```
 
-### GetRange / UpdateRange
+### GetRange / UpdateRange (local only)
+
+> **These two run locally only.** The cloud's Excel Online (Business) connector has no `GetRange` or `UpdateRange` operation, so a flow that calls them is emitted with an operation id Power Automate does not know and fails once deployed. Use them for local experiments; in a flow you deploy, read rows with `GetItems` (`ListRows`) or run an Office Script.
+
 ```typescript
 await ctx.connectors.excelonline.GetRange('ActionName', {
   source: 'drives/{drive-id}/items/{file-id}',
@@ -549,11 +651,15 @@ Access via `ctx.connectors.wordonline` | Connection: `shared_wordonlinebusiness`
 ### PopulateAWordTemplate
 ```typescript
 await ctx.connectors.wordonline.PopulateAWordTemplate('ActionName', {
-  source: 'drives/{drive-id}/items/{template-file-id}',
-  // Template fields are passed as key-value pairs
-  CustomerName: 'Contoso Inc.',
-  InvoiceDate: '2024-06-15',
-  Amount: '$1,500.00'
+  source: 'me',                               // or a SharePoint site URL, groups/<id>, sites/<id>
+  drive: '{drive-id}',                        // the document library's drive id
+  file: '/Templates/Invoice.docx',            // an item id or a path
+  // Template fields: one key per content control, by the control's numeric id (not its title).
+  // Compiles to dynamicFileSchema/1325480521, ...
+  dynamicFileSchema: {
+    '1325480521': 'Contoso Inc.',
+    '1873251098': '2024-06-15'
+  }
 }, 'shared_wordonlinebusiness');
 ```
 
@@ -594,15 +700,20 @@ await ctx.connectorWebhook('WaitForApproval', 'approvals', 'StartAndWaitForAnApp
 ```typescript
 await ctx.connectors.approvals.CreateAnApproval('CreateApproval', {
   approvalType: 'Basic',
-  title: 'Approve request',
-  assignedTo: 'approver@example.com'
+  ApprovalCreationInput: {                    // compiles to ApprovalCreationInput/title, ...
+    title: 'Approve request',
+    assignedTo: 'approver@example.com',
+    details: 'Please review.',
+    enableNotifications: true,
+    enableReassignment: true
+  }
 }, 'shared_approvals');
 ```
 
 ### WaitForAnApproval
 ```typescript
 await ctx.connectorWebhook('WaitForResult', 'approvals', 'WaitForAnApproval', {
-  approvalId: ctx.body('CreateApproval')?.['approvalId']
+  approvalName: ctx.body('CreateApproval')?.['name']
 }, 'shared_approvals');
 ```
 

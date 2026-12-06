@@ -12,28 +12,40 @@ class SharePoint_Create_Sharing_Link {
     // In a production flow, prefer a flow parameter bound to an environment
     // variable (ctx.parameters("...")), or values passed in via the trigger payload.
     let siteUrl = "https://contoso.sharepoint.com/sites/MySite";
-    let fileId = "b8c2e5f7-3456-4a7b-9012-3c4d5e6f7a8b";
+    // Sharing and approval operations address a file or folder by its library item:
+    // the library's list GUID (table) and the item's ID in it (id).
+    let libraryId = "aaaaaaaa-1111-2222-3333-444444444444";
+    let itemId = 12;
 
-    await ctx.connectors.sharepoint.CreateSharingLink("CreateViewOnlySharingLink", {
+    await ctx.connectors.sharepoint.CreateSharingLink("CreateViewLinkForOrganization", {
       dataset: ctx.variables("siteUrl"),
-      itemId: ctx.variables("fileId"),
-      linkType: "view",
-      scope: "anonymous"
+      table: ctx.variables("libraryId"),
+      id: ctx.variables("itemId"),
+      'permission/type': "view",
+      'permission/scope': "organization"
     });
+    // Asking for the same kind of link again returns the existing one (200 instead of 201).
     await ctx.connectors.sharepoint.CreateSharingLink("CreateEditLinkForOrganization", {
       dataset: ctx.variables("siteUrl"),
-      itemId: ctx.variables("fileId"),
-      linkType: "edit",
-      scope: "organization",
-      expirationDateTime: "2025-12-31T23:59:59Z"
+      table: ctx.variables("libraryId"),
+      id: ctx.variables("itemId"),
+      'permission/type': "edit",
+      'permission/scope': "organization"
     });
-    await ctx.connectors.sharepoint.CreateSharingLink("CreatePasswordProtectedLink", {
+    // "anonymous" (anyone with the link) only works when the tenant allows it.
+    // Only an anonymous link can expire.
+    await ctx.connectors.sharepoint.CreateSharingLink("CreateExpiringAnonymousLink", {
       dataset: ctx.variables("siteUrl"),
-      itemId: ctx.variables("fileId"),
-      linkType: "view",
-      scope: "anonymous",
-      password: "your-link-password",
-      expirationDateTime: "2025-12-31T23:59:59Z"
+      table: ctx.variables("libraryId"),
+      id: ctx.variables("itemId"),
+      'permission/type': "view",
+      'permission/scope': "anonymous",
+      'permission/expirationDateTime': "2030-12-31"
+    });
+    await ctx.compose("Links", {
+      view: ctx.body('CreateViewLinkForOrganization')?.['link']?.['webUrl'],
+      edit: ctx.body('CreateEditLinkForOrganization')?.['link']?.['webUrl'],
+      anonymous: ctx.body('CreateExpiringAnonymousLink')?.['link']?.['webUrl']
     });
   }
 

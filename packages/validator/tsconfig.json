@@ -9,7 +9,8 @@
   "include": ["src"],
   "references": [
     { "path": "../ir" },
-    { "path": "../expressions" }
+    { "path": "../expressions" },
+    { "path": "../connectors-shared" }
   ]
 }
 

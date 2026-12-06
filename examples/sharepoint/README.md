@@ -116,7 +116,8 @@ means, where to find it, and which mechanism to use in a production flow.
 - Example: `get-files-properties-only.ff.ts`
 - DSL: `ctx.connectors.sharepoint.GetFilesPropertiesOnly('Name', { ... }, 'shared_sharepointonline')`
 - Required params: `dataset`, `listId`
-- Optional params: `filter` (OData filter), `orderby`, `top`, `skip`, `folderPath`, `includeNestedItems`
+- Optional params: `filter` (OData filter), `orderby`, `top`, `folderPath`, `viewScopeOption` (`'Default'` = the folder's direct children only), `view`
+- These are all the parameters the cloud operation (`GetFileItems`) defines. `skip`, `select`, `expand` and `includeNestedItems` are refused: Power Automate rejects the flow on save with `WorkflowOperationParametersExtraParameter`, and `flowforger validate` reports them (`DSL052`).
 - Returns: Array of list items with File and Folder expanded
 
 **Get Item Changes** (`GetItemChanges`)
@@ -161,92 +162,71 @@ means, where to find it, and which mechanism to use in a production flow.
 - Lock a file for editing, preventing others from making changes
 - Example: `checkout-checkin-workflow.ff.ts`
 - DSL: `ctx.connectors.sharepoint.CheckOutFile('Name', { ... }, 'shared_sharepointonline')`
-- Required params: `dataset`, `fileId`
+- Required params: `dataset`, `table` (the library), `id` (the file's library item ID, e.g. `ItemId` from `GetFileMetadataByPath`)
 - Note: File remains locked until checked in or checkout is discarded
 
 **Check In File** (`CheckInFile`)
 - Release file lock and make changes visible to others
 - Example: `checkout-checkin-workflow.ff.ts`
 - DSL: `ctx.connectors.sharepoint.CheckInFile('Name', { ... }, 'shared_sharepointonline')`
-- Required params: `dataset`, `fileId`
-- Optional params: `comment` (check-in comment), `checkInType` (0=Minor, 1=Major, 2=Overwrite, default=1)
+- Required params: `dataset`, `table`, `id`, `parameter/comment`, `parameter/checkinType` (0=Minor, 1=Major, 2=Overwrite)
+- The short spellings `comment` and `checkInType` are written to the deployed flow under the `parameter/` prefix
 
 **Discard Check Out** (`DiscardCheckOut`)
 - Cancel checkout without saving changes
 - Example: `discard-checkout.ff.ts`
 - DSL: `ctx.connectors.sharepoint.DiscardCheckOut('Name', { ... }, 'shared_sharepointonline')`
-- Required params: `dataset`, `fileId`
+- Required params: `dataset`, `table`, `id`
 - Note: All changes made while checked out will be lost
 
 ### Sharing & Permissions Operations (Phase 6)
 
+Sharing operations address a file or folder by its library item: `table` (the list or
+library GUID) and `id` (the item's ID in it, e.g. `ItemId` from `CreateFile` or `ID`
+from `GetFileItems`), like the check-out operations.
+
 **Create Sharing Link** (`CreateSharingLink`)
-- Generate a shareable link for a file or folder
+- Create a sharing link for a file or folder
 - Examples: `create-sharing-link.ff.ts`, `sharing-workflow.ff.ts`
-- DSL: `ctx.connectors.sharepoint.CreateSharingLink('Name', { ... }, 'shared_sharepointonline')`
-- Required params: `dataset`, `itemId`, `linkType` (view/edit/embed)
-- Optional params:
-  - `scope` - 'anonymous' (anyone), 'organization' (org only), 'users' (specific people), default='anonymous'
-  - `expirationDateTime` - Link expiration date (ISO 8601 format)
-  - `password` - Password protection for the link
-- Link types:
-  - `view` - Read-only access
-  - `edit` - Read-write access
-  - `embed` - Embeddable view
-- Returns: Sharing link information including URL
+- Required params: `dataset`, `table`, `id`, `permission/type` (`view` or `edit`), `permission/scope` (`organization` or `anonymous`)
+- Optional: `permission/expirationDateTime` (`yyyy-MM-dd`; anonymous links only)
+- `anonymous` ("anyone with the link") only works when the tenant allows it
+- Returns the link as SharePoint describes it: `ctx.body('X')?.['link']?.['webUrl']` is the URL. Status `201` for a new link, `200` when the same kind of link already existed
 
 **Grant Access** (`GrantAccess`)
-- Share a file or folder with specific users or groups
+- Share an item or folder with specific people
 - Examples: `grant-access.ff.ts`, `sharing-workflow.ff.ts`
-- DSL: `ctx.connectors.sharepoint.GrantAccess('Name', { ... }, 'shared_sharepointonline')`
-- Required params: `dataset`, `itemId`, `recipients`, `roleValue`
-- Parameters:
-  - `recipients` - Email addresses (string or semicolon-separated list)
-  - `roleValue` - Permission level: 'view', 'edit', or 'owner'
-  - `sendEmail` - Send notification email (default: true)
-  - `emailSubject` - Custom email subject
-  - `emailBody` - Custom email body/message
-  - `requireSignIn` - Require sign-in to access (default: true)
-- Role values:
-  - `view` - Read permission
-  - `edit` - Contribute/Edit permission
-  - `owner` - Full Control permission
+- Required params: `dataset`, `table`, `id`, `parameter/recipients` (emails, separated by `;`), `parameter/roleValue`
+- `parameter/roleValue` is a SharePoint role id: `role:1073741826` (can view) or `role:1073741827` (can edit)
+- Optional: `parameter/emailBody` (the message), `parameter/sendEmail` (notify the recipients; on unless `false`)
+- Returns nothing (status `200`)
 
-**Stop Sharing** (`StopSharing`)
-- Remove all sharing permissions from a file or folder
+**Stop Sharing** (`UnshareItem`, local name `StopSharing`)
+- Delete all sharing links of an item and remove everyone with direct access except the owners
 - Examples: `stop-sharing.ff.ts`, `sharing-workflow.ff.ts`
-- DSL: `ctx.connectors.sharepoint.StopSharing('Name', { ... }, 'shared_sharepointonline')`
-- Required params: `dataset`, `itemId`
-- Note: Removes all sharing links and permissions for the item
+- Required params: `dataset`, `table`, `id`
+- Returns nothing (status `200`), also when nothing was shared
 
 ### Content Approval Operations (Phase 7)
 
-**Set Content Approval Status** (`SetContentApprovalStatus`)
-- Approve or reject a file/item in a list with content approval enabled
+**Set Content Approval Status** (`SetApprovalStatus`, local name `SetContentApprovalStatus`)
+- Approve, reject or resubmit an item of a list or library with content approval on
 - Examples: `set-approval-status.ff.ts`, `content-approval-workflow.ff.ts`, `approval-integration.ff.ts`
-- DSL: `ctx.connectors.sharepoint.SetContentApprovalStatus('Name', { ... }, 'shared_sharepointonline')`
-- Required params: `dataset`, `table` (list/library ID), `itemId`, `approvalStatus`
-- Optional params: `comments` - Approval/rejection comments
-- Approval status values:
-  - `Approved` (0) - Approve the item for publication
-  - `Rejected` (1) - Reject the item
-  - `Pending` (2) - Set to pending approval
-  - `Draft` (3) - Set to draft status
-- Note: The list/library must have content approval enabled in SharePoint settings
-- Returns: Success confirmation with approval status
+- Required params: `dataset`, `table`, `id`, `approvalAction` (`Approve`, `Reject` or `Submit`)
+- Optional: `comments`; `entityTag`, the file's current ETag (from `GetFileMetadata`), needed for a file when the action changes its status
+- What is allowed depends on the current status:
 
-**Get Content Approval Status** (`GetContentApprovalStatus`)
-- Retrieve approval status and metadata for an item
-- Examples: `get-approval-status.ff.ts`, `content-approval-workflow.ff.ts`, `approval-integration.ff.ts`
-- DSL: `ctx.connectors.sharepoint.GetContentApprovalStatus('Name', { ... }, 'shared_sharepointonline')`
-- Required params: `dataset`, `table` (list/library ID), `itemId`
-- Returns: Item with moderation fields:
-  - `_ModerationStatus` - Numeric status (0-3)
-  - `approvalStatusText` - Human-readable status (Approved/Rejected/Pending/Draft)
-  - `_ModerationComments` - Approval comments
-  - `Modified` - Last modified date
-  - `Editor` - Last modified by user
-- Use case: Check approval status before taking actions, audit approval history
+  | Status | Approve | Reject | Submit |
+  |---|---|---|---|
+  | Pending | → Approved | → Denied | nothing changes |
+  | Approved | nothing changes | refused (502) | refused (502) |
+  | Denied | refused (502) | nothing changes | an item goes back to Pending; a file is published, which needs minor versions in the library |
+
+- Returns `{ ETag, ApprovalLink, ContentApprovalStatus }` (no `ETag` for a list item)
+
+**Reading the approval status**
+- There is no "get approval status" operation. An item of a list or library with content approval on carries `{ModerationStatus}` (`Pending`, `Approved`, `Denied`, `Draft`, `Scheduled`) and, once an approver left one, `{ModerationComment}`: read them with `GetItem`, `GetFileItem` or the list operations
+- Examples: `get-approval-status.ff.ts`, `content-approval-workflow.ff.ts`
 
 ### Advanced & Specialized Operations (Phase 8)
 
@@ -284,17 +264,14 @@ means, where to find it, and which mechanism to use in a production flow.
   - `Hidden` - Visibility flag
 - Use case: View management, query extraction, UI customization
 
-**Resolve Person** (`ResolvePerson`)
-- Look up user information by email or login name
-- Examples: `resolve-person.ff.ts`, `advanced-workflow.ff.ts`
-- DSL: `ctx.connectors.sharepoint.ResolvePerson('Name', { ... }, 'shared_sharepointonline')`
-- Required params: `dataset`, `email` or `loginName`
-- Returns: User information:
-  - `Id` - User ID in SharePoint
-  - `Title` - Display name
-  - `Email` - Email address
-  - `LoginName` - User principal name
-  - `PrincipalType` - User, Group, etc.
+**Resolve Person** (`SearchForUser`, local name `ResolvePerson`)
+- Find the one user a person column would accept, by email, full name (or its beginning) or claims
+- Example: `resolve-person.ff.ts`
+- Required params: `dataset`, `table` (the list), `entityId` (the person column: internal name or id), `searchValue`
+- Returns a person column value: `Claims`, `DisplayName`, `Email`, `Picture`. Write `Claims` to a person column (`'item/Owner/Claims'`)
+- Fails (`404`) unless exactly one user matches
+- A site user without a list: `HttpRequest` with `_api/web/ensureuser`, as `advanced-workflow.ff.ts` does
+
 - Use case: User validation, permission assignment, people picker integration
 - Note: Automatically ensures user in site if not already present
 

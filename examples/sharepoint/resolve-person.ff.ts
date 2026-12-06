@@ -19,17 +19,30 @@ class SharePoint_Resolve_Person {
     // In a production flow, prefer a flow parameter bound to an environment
     // variable (ctx.parameters("...")), or values passed in via the trigger payload.
     let siteUrl = "https://contoso.sharepoint.com/sites/MySite";
+    // "Resolve person" finds the one user a person column would accept: it takes the list
+    // and the column (internal name or id) the value is meant for.
+    let listId = "bbbbbbbb-1111-2222-3333-444444444444";
 
-    await ctx.connectors.sharepoint.ResolvePerson("LookUpUserByEmail", {
+    // searchValue is an email, a full name (or its beginning), or a claims string. The action
+    // fails unless exactly one user matches.
+    await ctx.connectors.sharepoint.SearchForUser("LookUpUserByEmail", {
       dataset: ctx.variables("siteUrl"),
-      email: ctx.triggerBody().email
+      table: ctx.variables("listId"),
+      entityId: "AssignedTo",
+      searchValue: ctx.triggerBody().email
     });
     await ctx.compose("UserInformation", {
-      userId: ctx.body('LookUpUserByEmail').Id,
-      displayName: ctx.body('LookUpUserByEmail').Title,
-      email: ctx.body('LookUpUserByEmail').Email,
-      loginName: ctx.body('LookUpUserByEmail').LoginName,
-      principalType: ctx.body('LookUpUserByEmail').PrincipalType
+      claims: ctx.body('LookUpUserByEmail')?.['Claims'],
+      displayName: ctx.body('LookUpUserByEmail')?.['DisplayName'],
+      email: ctx.body('LookUpUserByEmail')?.['Email'],
+      picture: ctx.body('LookUpUserByEmail')?.['Picture']
+    });
+    // The result is what a person column takes: write its Claims.
+    await ctx.connectors.sharepoint.PostItem("AssignTask", {
+      dataset: ctx.variables("siteUrl"),
+      table: ctx.variables("listId"),
+      'item/Title': "Review the report",
+      'item/AssignedTo/Claims': ctx.body('LookUpUserByEmail')?.['Claims']
     });
   }
 

@@ -356,6 +356,28 @@ describe('Office365Connector', () => {
       assert.ok(lastCall().url.endsWith('/me/sendMail'), lastCall().url);
     });
 
+    // Measured (conformance/save-rules/connector-params.mjs): the V2 send operations have no
+    // IsHtml, and Power Automate refuses a flow that passes it. The deprecated SendEmail has it.
+    for (const [operation, params] of [
+      ['SendEmailV2', { 'emailMessage/IsHtml': true }],
+      ['SendEmailV2', { isHtml: false }],
+      ['sendEmail', { isHtml: true }],
+      ['SharedMailboxSendEmailV2', { 'emailMessage/MailboxAddress': 'shared@x.com', 'emailMessage/IsHtml': true }],
+    ] as const) {
+      it(`${operation} refuses ${Object.keys(params).pop()}: the cloud operation does not define it`, async () => {
+        await assert.rejects(
+          () => connector.invoke(operation, { 'emailMessage/To': 'a@x.com', 'emailMessage/Subject': 'S', 'emailMessage/Body': 'B', ...params }, ctx),
+          /does not contain a definition for parameter 'emailMessage\/IsHtml'/,
+        );
+        assert.equal(fetchCalls.length, 0, 'nothing is sent');
+      });
+    }
+
+    it('the deprecated SendEmail still takes IsHtml', async () => {
+      await connector.invoke('SendEmail', { 'emailMessage/To': 'a@x.com', 'emailMessage/Subject': 'S', 'emailMessage/Body': 'B', 'emailMessage/IsHtml': false }, ctx);
+      assert.equal(lastCall().body.message.body.contentType, 'Text');
+    });
+
     it('rejects an unknown operation', async () => {
       await assert.rejects(() => connector.invoke('NoSuchOp', {}, ctx), /unknown operation 'NoSuchOp'/);
     });

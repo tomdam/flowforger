@@ -146,7 +146,34 @@ describe('description length in validateLogicApps', () => {
     ]);
   });
 
-  it('checks the trigger; the flow description and the overflow metadata have no limit', () => {
+  it('the flow description: 1024 characters are fine, 1025 is a FLOW_DESCRIPTION_LENGTH warning', () => {
+    const at = (n: number) => validateLogicApps(def({ C: { type: 'Compose', inputs: 1, runAfter: {} } }, { description: 'a'.repeat(n) }));
+    assert.deepEqual(at(1024).issues.filter(i => i.code === 'FLOW_DESCRIPTION_LENGTH'), []);
+    const over = at(1025);
+    const w = over.issues.filter(i => i.code === 'FLOW_DESCRIPTION_LENGTH');
+    assert.deepEqual(w.map(i => [i.level, i.path]), [['warning', 'definition.description']]);
+    assert.match(w[0].message, /is 1025 characters; Power Automate allows 1024/);
+    // The flow deploys, so this is not an error
+    assert.equal(over.ok, true);
+  });
+
+  it('the flow description of a Flow IR is checked the same way', () => {
+    const ir = (n: number): any => ({
+      name: 'F',
+      description: 'a'.repeat(n),
+      nodes: [
+        { id: 'trg_1', type: 'trigger', kind: 'manual', name: 'manual', inputs: {} },
+        { id: 'act_1', type: 'action', kind: 'compose', name: 'C', inputs: 1 },
+      ],
+    });
+    assert.deepEqual(validateFlowIR(ir(1024)).issues.filter(i => i.code === 'FLOW_DESCRIPTION_LENGTH'), []);
+    assert.deepEqual(
+      validateFlowIR(ir(2604)).issues.filter(i => i.code === 'FLOW_DESCRIPTION_LENGTH').map(i => [i.level, i.path]),
+      [['warning', 'description']],
+    );
+  });
+
+  it('checks the trigger; a 1000-character flow description and the overflow metadata are fine', () => {
     const r = validateLogicApps({
       definition: {
         $schema: 'x', contentVersion: '1.0.0.0',

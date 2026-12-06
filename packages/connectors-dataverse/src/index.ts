@@ -6,7 +6,15 @@
  */
 
 import type { BaseConnector, RunContext } from '@flowforger/engine';
-import { BaseHttpClient, connectorResponse, extractItemFields, getParam, HttpError } from '@flowforger/connectors-shared';
+import {
+  BaseHttpClient,
+  connectorResponse,
+  extractItemFields,
+  findUndefinedCloudParameters,
+  getParam,
+  HttpError,
+  undefinedCloudParameterMessage,
+} from '@flowforger/connectors-shared';
 
 export interface DataverseConnectorOptions {
   baseUrl: string; // https://org.crm.dynamics.com
@@ -75,6 +83,25 @@ function base64ToUint8(base64: string): Uint8Array {
 }
 
 const LIST_OPTIONS = ['$select', '$filter', '$orderby', '$expand', '$top'];
+
+/**
+ * Rebuild nested objects from path keys: { 'OpportunityClose/subject': 'x' } becomes
+ * { OpportunityClose: { subject: 'x' } }. A connector action's nested parameter is written to
+ * the flow as `item/<name>/<property>` keys, so that is how an action's complex parameter arrives.
+ */
+function nestPaths(flat: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(flat)) {
+    const parts = key.split('/');
+    let target = out;
+    for (const part of parts.slice(0, -1)) {
+      const next = target[part];
+      target = (next && typeof next === 'object' && !Array.isArray(next) ? next : (target[part] = {})) as Record<string, unknown>;
+    }
+    target[parts[parts.length - 1]] = value;
+  }
+  return out;
+}
 const GET_OPTIONS = ['$select', '$expand'];
 
 /**
@@ -98,6 +125,14 @@ export class DataverseConnector extends BaseHttpClient implements BaseConnector 
 
   async invoke(operation: string, inputs: unknown, ctx: RunContext): Promise<unknown> {
     ctx.log?.({ type: 'dataverse.invoke', operation, inputs });
+
+    // A parameter the cloud operation does not define makes Power Automate refuse the flow on
+    // save, so it must not work here either (only operations in the cloud parameter catalog
+    // are checked; for ListRecords that is $skip, $apply, $count and the un-prefixed spellings).
+    const checked = findUndefinedCloudParameters('dataverse', operation, Object.keys((inputs ?? {}) as Record<string, unknown>));
+    if (checked && checked.undefined.length > 0) {
+      throw new Error(checked.undefined.map((p) => undefinedCloudParameterMessage(checked.operation, p)).join(' '));
+    }
 
     switch (operation) {
       case 'listRows':
@@ -203,15 +238,15 @@ export class DataverseConnector extends BaseHttpClient implements BaseConnector 
     const { entityName } = this.getEntityAndId(inputs);
 
     const query: Record<string, string | number | boolean | undefined> = {};
-    const select = getParam<string>(inputs, ['$select', 'select']);
-    const filter = getParam<string>(inputs, ['$filter', 'filter']);
-    const top = getParam<number>(inputs, ['$top', 'top']);
-    const orderby = getParam<string>(inputs, ['$orderby', 'orderby', 'orderBy']);
-    const expand = getParam<string>(inputs, ['$expand', 'expand']);
-    const skip = getParam<number>(inputs, ['$skip', 'skip']);
-    const skiptoken = getParam<string>(inputs, ['$skiptoken', 'skiptoken', 'skipToken']);
-    const apply = getParam<string>(inputs, ['$apply', 'apply']);
-    const count = getParam<boolean | string>(inputs, ['$count', 'count']);
+    // The cloud operation's own names. It has no $skip, $apply or $count, and nothing renames
+    // an un-prefixed spelling, so invoke() refuses those; names match without regard to case
+    // in the cloud, hence fetchxml.
+    const select = getParam<string>(inputs, ['$select']);
+    const filter = getParam<string>(inputs, ['$filter']);
+    const top = getParam<number>(inputs, ['$top']);
+    const orderby = getParam<string>(inputs, ['$orderby']);
+    const expand = getParam<string>(inputs, ['$expand']);
+    const skiptoken = getParam<string>(inputs, ['$skiptoken']);
     const fetchXml = getParam<string>(inputs, ['fetchXml', 'fetchxml']);
 
     if (select) query['$select'] = select;
@@ -219,10 +254,7 @@ export class DataverseConnector extends BaseHttpClient implements BaseConnector 
     if (top) query['$top'] = top;
     if (orderby) query['$orderby'] = orderby;
     if (expand) query['$expand'] = expand;
-    if (skip) query['$skip'] = skip;
     if (skiptoken) query['$skiptoken'] = skiptoken;
-    if (apply) query['$apply'] = apply;
-    if (count) query['$count'] = true;
     if (fetchXml) query['fetchXml'] = fetchXml;
 
     return toCloudRecords(
@@ -370,11 +402,11 @@ export class DataverseConnector extends BaseHttpClient implements BaseConnector 
   /** An action's parameters: the designer's `item/*` keys, a nested `item`, or (local) the remaining inputs. */
   private actionParams(inputs: Record<string, unknown>, known: string[]): Record<string, unknown> {
     const itemFields = extractItemFields(inputs);
-    if (Object.keys(itemFields).length > 0) return itemFields;
+    if (Object.keys(itemFields).length > 0) return nestPaths(itemFields);
     if (inputs.item && typeof inputs.item === 'object' && !Array.isArray(inputs.item)) {
       return inputs.item as Record<string, unknown>;
     }
-    return Object.fromEntries(Object.entries(inputs).filter(([k]) => !known.includes(k)));
+    return nestPaths(Object.fromEntries(Object.entries(inputs).filter(([k]) => !known.includes(k))));
   }
 
   /**
@@ -628,9 +660,17 @@ export class DataverseConnector extends BaseHttpClient implements BaseConnector 
 
   // ============= Search =============
 
-  private async getRelevantRows(inputs: Record<string, unknown>, ctx: RunContext): Promise<unknown> {
+  private async getRelevantRows(rawInputs: Record<string, unknown>, ctx: RunContext): Promise<unknown> {
+    // The cloud operation carries its request as SearchRequest/<name> keys (search, top, filter,
+    // entities, orderby, ...); a nested SearchRequest object compiles to the same keys. They are
+    // the search API's own names, so they go into the request as they are. The un-prefixed
+    // local spellings are read too.
+    const request = Object.fromEntries(
+      Object.entries(rawInputs).filter(([k]) => k.startsWith('SearchRequest/')).map(([k, v]) => [k.slice('SearchRequest/'.length), v]),
+    );
+    const inputs: Record<string, unknown> = { ...rawInputs, ...request };
     const searchText = getParam<string>(inputs, ['searchText', 'search', 'query']);
-    if (!searchText) throw new Error('GetRelevantRows requires searchText');
+    if (!searchText) throw new Error('GetRelevantRows requires SearchRequest/search');
 
     const searchRequest: Record<string, unknown> = { search: searchText };
 
@@ -641,6 +681,9 @@ export class DataverseConnector extends BaseHttpClient implements BaseConnector 
     if (inputs.skip) searchRequest.skip = inputs.skip;
     if (inputs.filter) searchRequest.filter = inputs.filter;
     if (inputs.orderby) searchRequest.orderby = inputs.orderby;
+    for (const name of ['searchtype', 'searchmode', 'facets', 'returntotalrecordcount']) {
+      if (request[name] != null) searchRequest[name] = request[name];
+    }
 
     // Search API uses different base URL
     const searchBaseUrl = this.baseUrl.replace('/api/data/v9.2', '');

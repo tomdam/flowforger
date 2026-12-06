@@ -17,6 +17,8 @@ class DvRelationships {
     // variable (ctx.parameters('...')), or values passed in via the trigger payload.
     let contactId = '00000000-0000-0000-0000-000000000001';
     let accountId = '00000000-0000-0000-0000-000000000002';
+    // The related row is given as its Web API URL, so the environment URL is needed.
+    let environmentUrl = 'https://yourorg.crm.dynamics.com';
 
     await ctx.connectors.dataverse.UpsertRecord('UpsertContact', {
       entityName: 'contacts',
@@ -29,16 +31,15 @@ class DvRelationships {
     await ctx.connectors.dataverse.AssociateEntities('AssociateContactToAccount', {
       entityName: 'accounts',
       recordId: ctx.variables('accountId'),
-      relationshipName: 'contact_customer_accounts',
-      relatedEntityName: 'contacts',
-      relatedRecordId: ctx.variables('contactId'),
+      associationEntityRelationship: 'contact_customer_accounts',
+      'item/@odata.id': ctx.concat(ctx.variables('environmentUrl'), '/api/data/v9.1/contacts(', ctx.variables('contactId'), ')'),
     });
 
     await ctx.connectors.dataverse.DisassociateEntities('DisassociateContactFromAccount', {
       entityName: 'accounts',
       recordId: ctx.variables('accountId'),
-      relationshipName: 'contact_customer_accounts',
-      relatedRecordId: ctx.variables('contactId'),
+      associationEntityRelationship: 'contact_customer_accounts',
+      $id: ctx.concat(ctx.variables('environmentUrl'), '/api/data/v9.1/contacts(', ctx.variables('contactId'), ')'),
     });
   }
 

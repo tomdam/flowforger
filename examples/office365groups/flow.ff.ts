@@ -12,10 +12,10 @@ class Office365GroupsListMembers {
 
   @Action()
   async run(ctx: FlowContext) {
-    await ctx.connectors.office365groups.ListGroups('ListGroups', { top: 10 });
+    await ctx.connectors.office365groups.ListGroups('ListGroups', { $top: 10 });
 
     /** @action ForEachGroup */
-    for (const _group of ctx.eval(`@body('ListGroups')?['value']`) ?? []) {
+    for (const _group of ctx.body('ListGroups')?.['value'] ?? []) {
       await ctx.connectors.office365groups.ListGroupMembers('ListGroupMembers', {
         groupId: ctx.eval(`@items('ForEachGroup')?['id']`),
       });

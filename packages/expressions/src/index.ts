@@ -16,6 +16,8 @@ export {
   expressionSaveErrors,
   expressionRuntimeErrors,
   argumentCountMessage,
+  strayAtSigns,
+  type StrayAtSign,
   type ExpressionSaveError,
   type ExpressionRuntimeError,
 } from './save-checks.js';

@@ -30,38 +30,41 @@ class SharePoint_Sharing_Workflow {
     await ctx.connectors.sharepoint.CreateFile("CreateDocument", {
       dataset: ctx.variables('siteUrl'),
       folderPath: "/Shared Documents",
-      fileName: ctx.triggerBody().fileName,
+      name: ctx.triggerBody().fileName,
       body: "This is a confidential document that needs to be shared securely."
     });
-    /** @action StoreFileID */
-    let fileId: string = ctx.body('CreateDocument').UniqueId;
+    // Sharing addresses the file by its library item: the library (table) and the item's ID.
+    /** @action StoreItemId */
+    let itemId: number = ctx.body('CreateDocument')?.['ItemId'];
     await ctx.connectors.sharepoint.CreateSharingLink("CreateSecureSharingLink", {
       dataset: ctx.variables('siteUrl'),
-      itemId: ctx.variables('fileId'),
-      linkType: "view",
-      scope: "organization",
-      expirationDateTime: ctx.addDays(ctx.utcNow(), 7)
+      table: ctx.variables('libraryId'),
+      id: ctx.variables('itemId'),
+      'permission/type': "view",
+      'permission/scope': "organization"
     });
+    // role:1073741827 = can edit (role:1073741826 = can view)
     await ctx.connectors.sharepoint.GrantAccess("GrantEditAccessToRecipients", {
       dataset: ctx.variables('siteUrl'),
-      itemId: ctx.variables('fileId'),
-      recipients: ctx.triggerBody().recipients,
-      roleValue: "edit",
-      sendEmail: true,
-      emailSubject: `New document shared: ${ctx.triggerBody().fileName}`,
-      emailBody: "A new document has been created and shared with you. You have edit permissions. The sharing link will expire in 7 days.",
-      requireSignIn: true
+      table: ctx.variables('libraryId'),
+      id: ctx.variables('itemId'),
+      'parameter/recipients': ctx.triggerBody().recipients,
+      'parameter/roleValue': "role:1073741827",
+      'parameter/emailBody': "A new document has been created and shared with you. You have edit permissions for 7 days.",
+      'parameter/sendEmail': true
     });
     await ctx.delay("WaitForDocumentReview", 7, "Day");
-    await ctx.connectors.sharepoint.StopSharing("RemoveSharingAfterExpiration", {
+    // Deletes the item's sharing links and removes everyone with direct access except the owners.
+    await ctx.connectors.sharepoint.UnshareItem("RemoveSharingAfterExpiration", {
       dataset: ctx.variables('siteUrl'),
-      itemId: ctx.variables('fileId')
+      table: ctx.variables('libraryId'),
+      id: ctx.variables('itemId')
     });
     await ctx.compose("Summary", {
       message: "Document sharing workflow completed",
-      fileId: ctx.variables('fileId'),
+      itemId: ctx.variables('itemId'),
       fileName: ctx.triggerBody().fileName,
-      sharingLink: ctx.body('CreateSecureSharingLink').sharingLinkInfo,
+      sharingLink: ctx.body('CreateSecureSharingLink')?.['link']?.['webUrl'],
       sharedWith: ctx.triggerBody().recipients,
       sharingRemoved: ctx.utcNow()
     });

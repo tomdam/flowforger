@@ -16,48 +16,56 @@ class SharePoint_Version_Control_Workflow {
 
     await ctx.connectors.sharepoint.GetFilesPropertiesOnly("GetFilesNeedingUpdate", {
       dataset: ctx.variables("siteUrl"),
-      listId: ctx.variables("libraryId"),
-      filter: "FSObjType eq 0 and FileLeafRef eq 'report.docx'",
-      top: 1
+      table: ctx.variables("libraryId"),
+      $filter: "FSObjType eq 0 and FileLeafRef eq 'report.docx'",
+      $top: 1
     });
-    let fileId: string = ctx.first(ctx.outputs('GetFilesNeedingUpdate')?.['value'])?.['File']?.['UniqueId'];
+    // The library item id addresses the file for check out / check in / discard (table + id);
+    // the file identifier addresses its content for UpdateFile.
+    let itemId: number = ctx.first(ctx.body('GetFilesNeedingUpdate')?.['value'])?.['ID'];
+    let fileIdentifier: string = ctx.first(ctx.body('GetFilesNeedingUpdate')?.['value'])?.['{Identifier}'];
     /** @action CheckIfFileFound */
-    if ((ctx.outputs('GetFilesNeedingUpdate')?.['value'].length > 0)) {
+    if (ctx.length(ctx.body('GetFilesNeedingUpdate')?.['value']) > 0) {
       await ctx.connectors.sharepoint.CheckOutFile("CheckOutForEditing", {
         dataset: ctx.variables("siteUrl"),
-        fileId: ctx.variables('fileId')
+        table: ctx.variables("libraryId"),
+        id: ctx.variables('itemId')
       });
       /** @action TryUpdateFile @type scope */
       {
         await ctx.connectors.sharepoint.UpdateFile("UpdateFileContent", {
           dataset: ctx.variables("siteUrl"),
-          fileId: ctx.variables('fileId'),
-          content: "Updated report content with new data"
+          id: ctx.variables('fileIdentifier'),
+          body: "Updated report content with new data"
         });
         await ctx.connectors.sharepoint.CheckInFile("CheckInWithMajorVersion", {
           dataset: ctx.variables("siteUrl"),
-          fileId: ctx.variables('fileId'),
-          comment: "Automated update - major version",
-          checkInType: 1
+          table: ctx.variables("libraryId"),
+          id: ctx.variables('itemId'),
+          'parameter/comment': "Automated update - major version",
+          'parameter/checkinType': 1
         });
       }
       /** @action HandleFailure @type scope @runAfter TryUpdateFile: Failed */
       {
         await ctx.connectors.sharepoint.DiscardCheckOut("DiscardChangesOnError", {
           dataset: ctx.variables("siteUrl"),
-          fileId: ctx.variables('fileId')
+          table: ctx.variables("libraryId"),
+          id: ctx.variables('itemId')
         });
       }
       /** @runAfter HandleFailure: Succeeded, Skipped */
       await ctx.connectors.sharepoint.GetItemChanges("GetVersionHistory", {
         dataset: ctx.variables("siteUrl"),
-        listId: ctx.variables("libraryId"),
-        itemId: ctx.first(ctx.outputs('GetFilesNeedingUpdate')?.['value'])?.['Id']
+        table: ctx.variables("libraryId"),
+        id: ctx.variables('itemId'),
+        // Required by the cloud operation: changes since this date (or version label)
+        since: ctx.addDays(ctx.utcNow(), -30)
       });
     }
     await ctx.compose("Summary", {
       message: "Version control workflow completed",
-      versionCount: ctx.outputs('GetVersionHistory')?.['value'].length
+      fileFound: ctx.length(ctx.body('GetFilesNeedingUpdate')?.['value']) > 0
     });
   }
 

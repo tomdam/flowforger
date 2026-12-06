@@ -24,9 +24,15 @@ class SharePoint_Advanced_Discovery_Workflow {
     });
     await ctx.connectors.sharepoint.GetLists("GetAllLists", { dataset: ctx.variables('siteUrl') });
     await ctx.filterArray("Get document libraries", ctx.body('GetAllLists').value, "@and(equals(item().BaseType, 1), equals(item().Hidden, false))");
-    await ctx.connectors.sharepoint.ResolvePerson("ResolveUser", {
+    // "Resolve person" needs a list and a person column. A site user without one is looked up
+    // with SharePoint's ensureuser, which answers with Id, Title, Email and LoginName.
+    await ctx.compose("EnsureUserBody", { logonName: ctx.triggerBody().userEmail });
+    await ctx.connectors.sharepoint.HttpRequest("ResolveUser", {
       dataset: ctx.variables('siteUrl'),
-      email: ctx.triggerBody().userEmail
+      'parameters/method': "POST",
+      'parameters/uri': "_api/web/ensureuser",
+      'parameters/headers': { Accept: "application/json;odata=nometadata", 'Content-Type': "application/json;odata=nometadata" },
+      'parameters/body': ctx.string(ctx.outputs('EnsureUserBody'))
     });
     /** @action ProcessEachLibrary */
     for (const item of ctx.body('Get document libraries')) {

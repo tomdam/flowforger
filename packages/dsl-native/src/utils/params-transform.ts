@@ -75,8 +75,9 @@ export function unflattenParams(params: Record<string, any>): Record<string, any
 
       // Split on "/" and create nested structure
       const parts = key.split('/');
-      // A segment flattenParams would not flatten again ('item/@odata.id', a dashed key)
-      // stays a flat key, or the round trip would change the parameter.
+      // A segment flattenParams would not flatten again ('item/@odata.id', a dashed key, or
+      // 'permission/type': an object with a `type` key is kept whole) stays a flat key, or
+      // the round trip would change the parameter.
       if (parts.slice(1).some(isUnflattenableSegment)) {
         result[key] = value;
         continue;
@@ -117,7 +118,7 @@ export function unflattenParams(params: Record<string, any>): Record<string, any
 
 /** A key flattenParams keeps as data rather than a parameter path segment (see isPlainObjectToFlatten). */
 function isUnflattenableSegment(key: string): boolean {
-  return key.startsWith('@') || (key.includes('-') && !/^-?\d+$/.test(key));
+  return key === 'type' || key.startsWith('@') || (key.includes('-') && !/^-?\d+$/.test(key));
 }
 
 /**

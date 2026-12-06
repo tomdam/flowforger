@@ -179,7 +179,10 @@ export interface TemplateError {
  * part. An @{...} whose inner text does not parse yields a text part with the
  * raw '@' + inner (lenient degrade). Never throws. An unterminated '@{'
  * leaves the rest of the string as text (and is an error for the strict and
- * diagnostics variants: the cloud refuses to save it).
+ * diagnostics variants: the cloud refuses to save it). '@@{' is an escaped
+ * '@{' and stays text, whatever follows it ("a@@{b}" is the text "a@{b}";
+ * the cloud saves 'x @@{ y' — conformance/save-rules/expressions.mjs,
+ * at-escaped-template*). The text part keeps the '@@{' as written.
  */
 export function parseTemplate(input: string): TemplatePart[] {
   return scanTemplate(input).parts;
@@ -210,6 +213,10 @@ function scanTemplate(input: string): { parts: TemplatePart[]; errors: TemplateE
   let textStart = 0;
 
   while (i < input.length) {
+    if (input[i] === '@' && input[i + 1] === '@' && input[i + 2] === '{') {
+      i += 3;
+      continue;
+    }
     if (input[i] === '@' && input[i + 1] === '{') {
       // Find the matching close brace, ignoring braces inside string literals.
       let j = i + 2;

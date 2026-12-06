@@ -20,18 +20,20 @@ class UnrepliedColleagueEmails {
   async run(ctx: FlowContext) {
     await ctx.compose('LookbackDate', ctx.getPastTime(ctx.parameters('DaysToCheck'), 'Day'));
 
-    // Inbox mails received since the lookback date (OData filter on receivedDateTime)
+    // The newest inbox mails. "Get emails" has no date filter parameter, so the lookback
+    // window is applied in the Filter array below.
     await ctx.connectors.office365.GetEmailsV2('GetInboxEmails', {
       folderPath: 'Inbox',
       fetchOnlyUnread: false,
       top: 100,
       includeAttachments: false,
-      filter: ctx.concat('receivedDateTime ge ', ctx.outputs('LookbackDate')),
     }, 'shared_office365');
 
-    // Keep the mails whose sender address contains the colleague domain
+    // Keep the mails inside the lookback window whose sender address contains the colleague domain
     await ctx.filterArray('ColleagueEmails', ctx.body('GetInboxEmails')?.['value'],
-      ctx.contains(ctx.item()?.['from'], ctx.parameters('ColleagueDomain')));
+      ctx.and(
+        ctx.greaterOrEquals(ctx.item()?.['receivedDateTime'], ctx.outputs('LookbackDate')),
+        ctx.contains(ctx.item()?.['from'], ctx.parameters('ColleagueDomain'))));
 
     // Sent mails: a thread with a sent mail has been answered
     await ctx.connectors.office365.GetEmailsV2('GetSentEmails', {
@@ -39,7 +41,6 @@ class UnrepliedColleagueEmails {
       fetchOnlyUnread: false,
       top: 200,
       includeAttachments: false,
-      filter: ctx.concat('receivedDateTime ge ', ctx.outputs('LookbackDate')),
     }, 'shared_office365');
 
     // A text-mode Select with one expression gives a plain array of conversation ids
@@ -66,7 +67,6 @@ class UnrepliedColleagueEmails {
           ctx.string(ctx.parameters('DaysToCheck')), ' days.</p>',
           ctx.body('EmailTable')),
         'emailMessage/Importance': 'Normal',
-        'emailMessage/IsHtml': true,
       }, 'shared_office365');
 
       await ctx.compose('Result', {

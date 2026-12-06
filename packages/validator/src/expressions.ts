@@ -10,6 +10,11 @@
  *     without a name or with a non-text literal name, and EXPR_SYNTAX for a
  *     double-quoted string: what the cloud refuses to save beyond the grammar
  *     (`expressionSaveErrors`, measured by conformance/save-rules/expressions)
+ *   - EXPR_NESTED_AT (error): an '@' inside an expression — before an argument,
+ *     or anywhere inside @{...} such as `@{@concat('a')}` (`strayAtSigns`, the
+ *     `at-*` cases of the same set). Its own code, not EXPR_SYNTAX: the DSL
+ *     writes such an '@' by putting ctx.eval('@…') inside another expression,
+ *     which no check of a single ctx.eval literal can see
  *   - EXPR_ARG_COUNT (warning): any other call with a number of arguments the
  *     function does not take; the cloud saves it and fails it at run time
  *     (`expressionRuntimeErrors`, conformance/flows/expr-errors.ff.ts)
@@ -26,6 +31,7 @@ import {
   KNOWN_FUNCTIONS,
   expressionSaveErrors,
   expressionRuntimeErrors,
+  strayAtSigns,
   type ExprNode,
 } from '@flowforger/expressions';
 import type { ValidationIssue } from './index.js';
@@ -78,9 +84,9 @@ function childRole(role: Role, key: string, child: unknown): Role {
   }
 }
 
-function walk(value: unknown, path: string, issues: ValidationIssue[], role: Role = 'other'): void {
+function walk(value: unknown, path: string, issues: ValidationIssue[], role: Role = 'other', irCondition = false): void {
   if (typeof value === 'string') {
-    checkString(value, path, issues);
+    checkString(value, path, issues, irCondition);
     return;
   }
   if (Array.isArray(value)) {
@@ -91,12 +97,14 @@ function walk(value: unknown, path: string, issues: ValidationIssue[], role: Rol
   if (value && typeof value === 'object') {
     for (const [k, v] of Object.entries(value)) {
       if (role === 'node' && k === 'description') continue;
-      walk(v, `${path}.${k}`, issues, childRole(role, k, v));
+      // A Flow IR If condition is a string the emitter turns into a condition object.
+      const irCondition = role === 'node' && k === 'condition' && (value as { type?: unknown }).type === 'if';
+      walk(v, `${path}.${k}`, issues, childRole(role, k, v), irCondition);
     }
   }
 }
 
-function checkString(s: string, path: string, issues: ValidationIssue[]): void {
+function checkString(s: string, path: string, issues: ValidationIssue[], irCondition = false): void {
   const trimmed = s.trim();
 
   // Full expression: starts with '@' (but not the '@{' template form and not
@@ -113,6 +121,7 @@ function checkString(s: string, path: string, issues: ValidationIssue[]): void {
       });
       return;
     }
+    reportStrayAt(trimmed, irCondition ? 'condition' : 'expression', trimmed, path, issues);
     reportUnknownFunctions(node, path, issues);
     reportSaveErrors(node, trimmed, path, issues);
     return;
@@ -132,10 +141,29 @@ function checkString(s: string, path: string, issues: ValidationIssue[]): void {
     }
     for (const part of parts) {
       if (part.kind !== 'expr') continue;
+      reportStrayAt(part.raw, 'segment', s, path, issues);
       reportUnknownFunctions(part.node, path, issues);
       reportSaveErrors(part.node, s, path, issues);
     }
   }
+}
+
+/**
+ * An '@' inside an expression: the shared parser reads past it, the cloud refuses to save it.
+ * One issue per expression is enough; every further '@' has the same cause.
+ */
+function reportStrayAt(expression: string, kind: 'expression' | 'segment' | 'condition', text: string, path: string, issues: ValidationIssue[]): void {
+  const [first] = strayAtSigns(expression, kind);
+  if (!first) return;
+  issues.push({
+    level: 'error',
+    code: 'EXPR_NESTED_AT',
+    message:
+      `Invalid expression: an '@' starts an expression and cannot appear inside one. Power Automate rejects the flow on save ("${first.message}"). ` +
+      `Remove the inner '@': write @{concat(...)} and @concat(length(...)), not @{@concat(...)} or @concat(@length(...)). ` +
+      `In the DSL this comes from ctx.eval('@…') inside a template literal or a ctx helper; use typed helpers there (ctx.if(...), arr.join(', ')). (${truncate(text)})`,
+    path,
+  });
 }
 
 /** What the cloud refuses to save beyond the grammar: unnamed references, double quotes. */

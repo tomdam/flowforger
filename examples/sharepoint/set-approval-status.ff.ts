@@ -12,29 +12,41 @@ class SharePoint_Set_Approval_Status {
     // In a production flow, prefer a flow parameter bound to an environment
     // variable (ctx.parameters("...")), or values passed in via the trigger payload.
     let siteUrl = "https://contoso.sharepoint.com/sites/MySite";
+    // Sharing and approval operations address a file or folder by its library item:
+    // the library's list GUID (table) and the item's ID in it (id).
     let libraryId = "aaaaaaaa-1111-2222-3333-444444444444";
+    let itemId = 12;
 
-    await ctx.connectors.sharepoint.SetContentApprovalStatus("ApproveDocument", {
+    // A library with content approval on returns the status with the file's properties.
+    await ctx.connectors.sharepoint.GetFileItem("GetDocument", {
       dataset: ctx.variables("siteUrl"),
       table: ctx.variables("libraryId"),
-      itemId: "5",
-      approvalStatus: "Approved",
-      comments: "Document meets all quality standards and is approved for publication"
+      id: ctx.variables("itemId"),
     });
-    await ctx.connectors.sharepoint.SetContentApprovalStatus("RejectDocumentWithComments", {
+    // An action that changes a file's status needs the file's current ETag.
+    await ctx.connectors.sharepoint.GetFileMetadata("GetDocumentMetadata", {
       dataset: ctx.variables("siteUrl"),
-      table: ctx.variables("libraryId"),
-      itemId: "6",
-      approvalStatus: "Rejected",
-      comments: "Document requires additional review. Please address formatting issues and resubmit."
+      id: ctx.body('GetDocument')?.['{Identifier}']
     });
-    await ctx.connectors.sharepoint.SetContentApprovalStatus("SetToPendingApproval", {
-      dataset: ctx.variables("siteUrl"),
-      table: ctx.variables("libraryId"),
-      itemId: "7",
-      approvalStatus: "Pending",
-      comments: "Awaiting review from management team"
-    });
+    // approvalAction is Approve, Reject or Submit. What is allowed depends on the current
+    // status: a Pending item can be approved or rejected, a rejected (Denied) one can be
+    // submitted again, and an action that would not change the status does nothing.
+    /** @action CheckIfPending */
+    if (ctx.body('GetDocument')?.['{ModerationStatus}'] === 'Pending') {
+      await ctx.connectors.sharepoint.SetApprovalStatus("ApproveDocument", {
+        dataset: ctx.variables("siteUrl"),
+        table: ctx.variables("libraryId"),
+        id: ctx.variables("itemId"),
+        approvalAction: "Approve",
+        comments: "Document meets all quality standards and is approved for publication",
+        entityTag: ctx.body('GetDocumentMetadata')?.['ETag']
+      });
+    } else {
+      await ctx.compose("NothingToApprove", {
+        message: "The document is not waiting for approval",
+        status: ctx.body('GetDocument')?.['{ModerationStatus}']
+      });
+    }
   }
 
   constructor(ctx: FlowContext) {

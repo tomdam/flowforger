@@ -3,7 +3,22 @@
  * These are used for ctx.connectors.{connector}.{operation} completions.
  */
 
+import { getCloudOperation } from '@flowforger/connectors-shared';
 import type { ConnectorOperation } from '../types.js';
+
+/**
+ * The parameters of an operation whose cloud parameter list is known, from the catalog the
+ * validator checks against (CONNECTOR_PARAM_UNDEFINED / DSL052), so the editor never offers a
+ * parameter that Power Automate refuses on save.
+ */
+function cloudParameters(connector: string, operationId: string): ConnectorOperation['parameters'] {
+  return (getCloudOperation(connector, operationId)?.parameters ?? []).map((p) => ({
+    name: p.name,
+    type: p.type,
+    description: p.description,
+    ...(p.required ? {} : { optional: true }),
+  }));
+}
 
 /**
  * Dataverse connector operations.
@@ -12,20 +27,9 @@ export const dataverseOperations: ConnectorOperation[] = [
   {
     connector: 'dataverse',
     operation: 'ListRecords',
-    description: 'List rows from a Dataverse table.',
-    parameters: [
-      { name: 'entityName', type: 'string', description: 'Entity set name — the PLURAL collection name used in the Web API path (e.g., "accounts"), not the singular logical name' },
-      { name: '$filter', type: 'string', description: 'OData filter expression', optional: true },
-      { name: '$select', type: 'string', description: 'Columns to return', optional: true },
-      { name: '$orderby', type: 'string', description: 'Sort order', optional: true },
-      { name: '$top', type: 'number', description: 'Maximum rows to return', optional: true },
-      { name: '$expand', type: 'string', description: 'Related entities to expand', optional: true },
-      { name: '$skip', type: 'number', description: 'Rows to skip', optional: true },
-      { name: '$skiptoken', type: 'string', description: 'Paging cookie returned by a previous page', optional: true },
-      { name: '$apply', type: 'string', description: 'OData aggregation/grouping expression', optional: true },
-      { name: '$count', type: 'boolean', description: 'Include the total row count as @odata.count', optional: true },
-      { name: 'fetchXml', type: 'string', description: 'FetchXML query (alternative to $filter/$select)', optional: true },
-    ],
+    description: 'List rows from a Dataverse table. entityName is the entity set name: the PLURAL collection name used in the Web API path (e.g., "accounts"), not the singular logical name.',
+    // No $skip, $apply or $count: the cloud operation refuses them on save (cloud-operations.ts)
+    parameters: cloudParameters('dataverse', 'ListRecords'),
   },
   {
     connector: 'dataverse',
@@ -97,14 +101,13 @@ export const sharePointOperations: ConnectorOperation[] = [
     connector: 'sharepoint',
     operation: 'GetItems',
     description: 'Get items from a SharePoint list.',
-    parameters: [
-      { name: 'dataset', type: 'string', description: 'Site URL' },
-      { name: 'table', type: 'string', description: 'List GUID or title' },
-      { name: '$filter', type: 'string', description: 'OData filter expression', optional: true },
-      { name: '$orderby', type: 'string', description: 'Sort order', optional: true },
-      { name: '$top', type: 'number', description: 'Maximum items to return', optional: true },
-      { name: '$select', type: 'string', description: 'Columns to return', optional: true },
-    ],
+    parameters: cloudParameters('sharepoint', 'GetItems'),
+  },
+  {
+    connector: 'sharepoint',
+    operation: 'GetFileItems',
+    description: 'Get files (properties only) from a document library.',
+    parameters: cloudParameters('sharepoint', 'GetFileItems'),
   },
   {
     connector: 'sharepoint',
@@ -174,9 +177,8 @@ export const sharePointOperations: ConnectorOperation[] = [
     description: 'Create a new folder.',
     parameters: [
       { name: 'dataset', type: 'string', description: 'Site URL' },
-      { name: 'table', type: 'string', description: 'Library name' },
-      { name: 'folderPath', type: 'string', description: 'Parent folder path' },
-      { name: 'name', type: 'string', description: 'New folder name' },
+      { name: 'table', type: 'string', description: 'Library GUID' },
+      { name: 'parameters/path', type: 'string', description: 'Folder path inside the library; missing levels are created' },
     ],
   },
   {
@@ -236,7 +238,7 @@ export const sharePointOperations: ConnectorOperation[] = [
       { name: 'sourceFileId', type: 'string', description: 'Source file identifier' },
       { name: 'destinationDataset', type: 'string', description: 'Destination site URL' },
       { name: 'destinationFolderPath', type: 'string', description: 'Destination folder path' },
-      { name: 'name', type: 'string', description: 'New file name', optional: true },
+      { name: 'nameConflictBehavior', type: 'number', description: 'If the name exists: 0 = fail, 1 = replace, 2 = rename' },
     ],
   },
   {
@@ -248,7 +250,7 @@ export const sharePointOperations: ConnectorOperation[] = [
       { name: 'sourceFileId', type: 'string', description: 'Source file identifier' },
       { name: 'destinationDataset', type: 'string', description: 'Destination site URL' },
       { name: 'destinationFolderPath', type: 'string', description: 'Destination folder path' },
-      { name: 'name', type: 'string', description: 'New file name', optional: true },
+      { name: 'nameConflictBehavior', type: 'number', description: 'If the name exists: 0 = fail, 1 = replace, 2 = rename' },
     ],
   },
   {
@@ -260,7 +262,7 @@ export const sharePointOperations: ConnectorOperation[] = [
       { name: 'sourceFileId', type: 'string', description: 'Source file identifier' },
       { name: 'destinationDataset', type: 'string', description: 'Destination site URL' },
       { name: 'destinationFolderPath', type: 'string', description: 'Destination folder path' },
-      { name: 'name', type: 'string', description: 'New file name', optional: true },
+      { name: 'nameConflictBehavior', type: 'number', description: 'If the name exists: 0 = fail, 1 = replace, 2 = rename' },
     ],
   },
   {
@@ -272,7 +274,7 @@ export const sharePointOperations: ConnectorOperation[] = [
       { name: 'sourceFileId', type: 'string', description: 'Source file identifier' },
       { name: 'destinationDataset', type: 'string', description: 'Destination site URL' },
       { name: 'destinationFolderPath', type: 'string', description: 'Destination folder path' },
-      { name: 'name', type: 'string', description: 'New file name', optional: true },
+      { name: 'nameConflictBehavior', type: 'number', description: 'If the name exists: 0 = fail, 1 = replace, 2 = rename' },
     ],
   },
   {
@@ -291,7 +293,7 @@ export const sharePointOperations: ConnectorOperation[] = [
     parameters: [
       { name: 'dataset', type: 'string', description: 'Site URL' },
       { name: 'table', type: 'string', description: 'Library name' },
-      { name: 'folderId', type: 'string', description: 'Folder identifier', optional: true },
+      { name: 'folderPath', type: 'string', description: 'Limit to a folder', optional: true },
     ],
   },
   {
@@ -324,7 +326,6 @@ export const office365Operations: ConnectorOperation[] = [
       { name: 'cc', type: 'string', description: 'CC recipients', optional: true },
       { name: 'bcc', type: 'string', description: 'BCC recipients', optional: true },
       { name: 'importance', type: 'string', description: 'Importance (Low, Normal, High)', optional: true },
-      { name: 'isHtml', type: 'boolean', description: 'Whether body is HTML', optional: true },
     ],
   },
   {
@@ -383,7 +384,7 @@ export const office365Operations: ConnectorOperation[] = [
     parameters: [
       { name: 'messageId', type: 'string', description: 'Original message ID' },
       { name: 'to', type: 'string', description: 'Forward recipients' },
-      { name: 'body', type: 'string', description: 'Additional message', optional: true },
+      { name: 'comment', type: 'string', description: 'Additional message', optional: true },
     ],
   },
   {
@@ -400,7 +401,7 @@ export const office365Operations: ConnectorOperation[] = [
     description: 'Move an email to a folder.',
     parameters: [
       { name: 'messageId', type: 'string', description: 'Message ID' },
-      { name: 'destinationFolderPath', type: 'string', description: 'Destination folder' },
+      { name: 'folderPath', type: 'string', description: 'Destination folder: a folder id or a well-known name' },
     ],
   },
   {
@@ -425,9 +426,10 @@ export const office365Operations: ConnectorOperation[] = [
     operation: 'GetEventsV4',
     description: 'Get calendar events.',
     parameters: [
-      { name: 'calendarId', type: 'string', description: 'Calendar ID', optional: true },
-      { name: 'startDateTime', type: 'string', description: 'Start filter', optional: true },
-      { name: 'endDateTime', type: 'string', description: 'End filter', optional: true },
+      { name: 'calendarId', type: 'string', description: 'Calendar ID' },
+      { name: '$filter', type: 'string', description: 'OData filter, e.g. a start/end window', optional: true },
+      { name: '$orderby', type: 'string', description: 'Sort order', optional: true },
+      { name: '$top', type: 'number', description: 'Maximum events to return', optional: true },
     ],
   },
   {
@@ -463,10 +465,10 @@ export const wordOnlineOperations: ConnectorOperation[] = [
     operation: 'PopulateAWordTemplate',
     description: 'Populate a Word template with data.',
     parameters: [
-      { name: 'source', type: 'string', description: 'Document location' },
-      { name: 'locationName', type: 'string', description: 'Library name' },
-      { name: 'file', type: 'string', description: 'File path' },
-      { name: 'data', type: 'object', description: 'Template data' },
+      { name: 'source', type: 'string', description: 'Document location (me, a site URL, groups/<id>, sites/<id>)' },
+      { name: 'drive', type: 'string', description: "The document library's drive id" },
+      { name: 'file', type: 'string', description: 'File id or path' },
+      { name: 'dynamicFileSchema', type: 'object', description: 'Template fields: one key per content control, by its numeric id', optional: true },
     ],
   },
   {
@@ -474,9 +476,9 @@ export const wordOnlineOperations: ConnectorOperation[] = [
     operation: 'ConvertWordDocumentToPdf',
     description: 'Convert a Word document to PDF.',
     parameters: [
-      { name: 'source', type: 'string', description: 'Document location' },
-      { name: 'locationName', type: 'string', description: 'Library name' },
-      { name: 'file', type: 'string', description: 'File path' },
+      { name: 'source', type: 'string', description: 'Document location (me, a site URL, groups/<id>, sites/<id>)' },
+      { name: 'drive', type: 'string', description: "The document library's drive id" },
+      { name: 'file', type: 'string', description: 'File id or path' },
     ],
   },
 ];
@@ -531,7 +533,8 @@ export const excelOnlineOperations: ConnectorOperation[] = [
       { name: 'drive', type: 'string', description: 'Document library' },
       { name: 'file', type: 'string', description: 'File path' },
       { name: 'table', type: 'string', description: 'Table name' },
-      { name: 'id', type: 'string', description: 'Row ID' },
+      { name: 'idColumn', type: 'string', description: 'Key column' },
+      { name: 'id', type: 'string', description: 'Key value of the row' },
       { name: 'item', type: 'object', description: 'Row data' },
     ],
   },
@@ -544,7 +547,8 @@ export const excelOnlineOperations: ConnectorOperation[] = [
       { name: 'drive', type: 'string', description: 'Document library' },
       { name: 'file', type: 'string', description: 'File path' },
       { name: 'table', type: 'string', description: 'Table name' },
-      { name: 'id', type: 'string', description: 'Row ID' },
+      { name: 'idColumn', type: 'string', description: 'Key column' },
+      { name: 'id', type: 'string', description: 'Key value of the row' },
     ],
   },
 ];
@@ -558,12 +562,14 @@ export const approvalsOperations: ConnectorOperation[] = [
     operation: 'StartAndWaitForAnApproval',
     description: 'Start an approval and wait for a response.',
     parameters: [
-      { name: 'approvalType', type: 'string', description: 'Approval type (Basic, Custom)' },
-      { name: 'title', type: 'string', description: 'Approval title' },
-      { name: 'assignedTo', type: 'string', description: 'Approvers (semicolon-separated)' },
-      { name: 'details', type: 'string', description: 'Approval details', optional: true },
-      { name: 'itemLink', type: 'string', description: 'Link to item', optional: true },
-      { name: 'itemLinkDescription', type: 'string', description: 'Link description', optional: true },
+      { name: 'approvalType', type: 'string', description: 'Approval type (Basic, CustomResponse)' },
+      { name: 'WebhookApprovalCreationInput/title', type: 'string', description: 'Approval title' },
+      { name: 'WebhookApprovalCreationInput/assignedTo', type: 'string', description: 'Approvers (semicolon-separated)' },
+      { name: 'WebhookApprovalCreationInput/details', type: 'string', description: 'Approval details', optional: true },
+      { name: 'WebhookApprovalCreationInput/itemLink', type: 'string', description: 'Link to item', optional: true },
+      { name: 'WebhookApprovalCreationInput/itemLinkDescription', type: 'string', description: 'Link description', optional: true },
+      { name: 'WebhookApprovalCreationInput/enableNotifications', type: 'boolean', description: 'Notify the approvers', optional: true },
+      { name: 'WebhookApprovalCreationInput/enableReassignment', type: 'boolean', description: 'Allow reassignment', optional: true },
     ],
   },
   {
@@ -572,9 +578,11 @@ export const approvalsOperations: ConnectorOperation[] = [
     description: 'Create an approval without waiting.',
     parameters: [
       { name: 'approvalType', type: 'string', description: 'Approval type' },
-      { name: 'title', type: 'string', description: 'Approval title' },
-      { name: 'assignedTo', type: 'string', description: 'Approvers' },
-      { name: 'details', type: 'string', description: 'Approval details', optional: true },
+      { name: 'ApprovalCreationInput/title', type: 'string', description: 'Approval title' },
+      { name: 'ApprovalCreationInput/assignedTo', type: 'string', description: 'Approvers (semicolon-separated)' },
+      { name: 'ApprovalCreationInput/details', type: 'string', description: 'Approval details', optional: true },
+      { name: 'ApprovalCreationInput/enableNotifications', type: 'boolean', description: 'Notify the approvers', optional: true },
+      { name: 'ApprovalCreationInput/enableReassignment', type: 'boolean', description: 'Allow reassignment', optional: true },
     ],
   },
   {
@@ -582,7 +590,7 @@ export const approvalsOperations: ConnectorOperation[] = [
     operation: 'WaitForAnApproval',
     description: 'Wait for an existing approval to complete.',
     parameters: [
-      { name: 'approvalId', type: 'string', description: 'Approval ID' },
+      { name: 'approvalName', type: 'string', description: 'The approval to wait for: the name CreateAnApproval returned' },
     ],
   },
 ];

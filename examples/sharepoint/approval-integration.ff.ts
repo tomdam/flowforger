@@ -21,62 +21,64 @@ class SharePoint_Approval_Integration_with_Power_Automate_Approvals {
     // This example takes its configuration from the trigger payload - the caller
     // supplies the site and item to act on. The alternative is a flow parameter
     // bound to an environment variable, for values fixed per environment.
-    await ctx.connectors.sharepoint.GetContentApprovalStatus("GetDocumentDetails", {
+    // A library with content approval on returns the status with the file's properties
+    // ({ModerationStatus}); a newly uploaded document is Pending.
+    await ctx.connectors.sharepoint.GetFileItem("GetDocumentDetails", {
       dataset: ctx.triggerBody().siteUrl,
       table: ctx.triggerBody().libraryId,
-      itemId: ctx.triggerBody().itemId
+      id: ctx.triggerBody().itemId,
     });
-    await ctx.connectors.sharepoint.SetContentApprovalStatus("SetToPendingApproval", {
+    // An action that changes a file's status needs the file's current ETag.
+    await ctx.connectors.sharepoint.GetFileMetadata("GetDocumentETag", {
       dataset: ctx.triggerBody().siteUrl,
-      table: ctx.triggerBody().libraryId,
-      itemId: ctx.triggerBody().itemId,
-      approvalStatus: "Pending",
-      comments: "Pending approval from designated approver"
+      id: ctx.body('GetDocumentDetails')?.['{Identifier}']
     });
     await ctx.connectorWebhook("StartApprovalRequest", "approvals", "StartAndWaitForAnApproval", {
       approvalType: "Basic",
       WebhookApprovalCreationInput: {
-        title: `Approval Required: ${ctx.body('GetDocumentDetails').Title}`,
+        title: ctx.concat('Approval Required: ', ctx.body('GetDocumentDetails')?.['{FilenameWithExtension}']),
         assignedTo: ctx.triggerBody().approverEmail,
-        details: `Please review and approve the document: ${ctx.body('GetDocumentDetails').Title}
-
-Current Status: ${ctx.body('GetDocumentDetails').approvalStatusText}
-Last Modified: ${ctx.body('GetDocumentDetails').Modified}`,
+        details: ctx.concat(
+          'Please review and approve the document: ', ctx.body('GetDocumentDetails')?.['{FilenameWithExtension}'],
+          ' (current status: ', ctx.body('GetDocumentDetails')?.['{ModerationStatus}'],
+          ', last modified: ', ctx.body('GetDocumentDetails')?.['Modified'], ')'),
         enableNotifications: true,
         enableReassignment: true
       }
     });
     /** @action CheckApprovalResponse */
     if ((ctx.body('StartApprovalRequest').outcome === 'Approve')) {
-      await ctx.connectors.sharepoint.SetContentApprovalStatus("ApproveInSharePoint", {
+      await ctx.connectors.sharepoint.SetApprovalStatus("ApproveInSharePoint", {
         dataset: ctx.triggerBody().siteUrl,
         table: ctx.triggerBody().libraryId,
-        itemId: ctx.triggerBody().itemId,
-        approvalStatus: "Approved",
-        comments: `Approved by ${ctx.body('StartApprovalRequest').responses[0].approver.displayName} - ${ctx.body('StartApprovalRequest').responses[0].comments}`
+        id: ctx.triggerBody().itemId,
+        approvalAction: "Approve",
+        comments: ctx.concat('Approved by ', ctx.body('StartApprovalRequest').responses[0].approver.displayName),
+        entityTag: ctx.body('GetDocumentETag')?.['ETag']
       });
     } else {
-      await ctx.connectors.sharepoint.SetContentApprovalStatus("RejectInSharePoint", {
+      await ctx.connectors.sharepoint.SetApprovalStatus("RejectInSharePoint", {
         dataset: ctx.triggerBody().siteUrl,
         table: ctx.triggerBody().libraryId,
-        itemId: ctx.triggerBody().itemId,
-        approvalStatus: "Rejected",
-        comments: `Rejected by ${ctx.body('StartApprovalRequest').responses[0].approver.displayName} - ${ctx.body('StartApprovalRequest').responses[0].comments}`
+        id: ctx.triggerBody().itemId,
+        approvalAction: "Reject",
+        comments: ctx.concat('Rejected by ', ctx.body('StartApprovalRequest').responses[0].approver.displayName),
+        entityTag: ctx.body('GetDocumentETag')?.['ETag']
       });
     }
-    await ctx.connectors.sharepoint.GetContentApprovalStatus("GetFinalStatus", {
+    await ctx.connectors.sharepoint.GetFileItem("GetFinalStatus", {
       dataset: ctx.triggerBody().siteUrl,
       table: ctx.triggerBody().libraryId,
-      itemId: ctx.triggerBody().itemId
+      id: ctx.triggerBody().itemId,
     });
     await ctx.compose("Summary", {
       approvalCompleted: ctx.utcNow(),
-      document: ctx.body('GetDocumentDetails').Title,
+      document: ctx.body('GetDocumentDetails')?.['{FilenameWithExtension}'],
       approver: ctx.body('StartApprovalRequest').responses[0].approver.displayName,
       outcome: ctx.body('StartApprovalRequest').outcome,
       comments: ctx.body('StartApprovalRequest').responses[0].comments,
-      finalStatus: ctx.body('GetFinalStatus').approvalStatusText,
-      moderationComments: ctx.body('GetFinalStatus')._ModerationComments
+      finalStatus: ctx.body('GetFinalStatus')?.['{ModerationStatus}'],
+      moderationComments: ctx.body('GetFinalStatus')?.['{ModerationComment}']
     });
   }
 

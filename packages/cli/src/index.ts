@@ -784,13 +784,19 @@ async function main() {
             'EXPR_UNKNOWN_ACTION', 'ACTION_NAME_DUPLICATE', 'VARIABLE_UNDEFINED', // DSL004, DSL005, DSL007
             'EXPR_LOOP_REFERENCE', 'VAR_INIT_NESTED', 'EXPR_UNKNOWN_PARAMETER', // DSL012/013, DSL014, DSL015
             'RUNAFTER_STATUS', 'RUNAFTER_UNKNOWN', 'RUNAFTER_SELF', // DSL021, DSL022
-            'VAR_INIT_DUPLICATE', 'EXPR_SYNTAX', 'EXPR_UNKNOWN_FUNCTION', // DSL030, DSL033, DSL034
+            'VAR_INIT_DUPLICATE', 'EXPR_UNKNOWN_FUNCTION', // DSL030, DSL034
             'RESPONSE_NESTED', 'TERMINATE_NESTED', 'RESPONSE_TRIGGER', // DSL037, DSL038
             'ACTION_NAME_LENGTH', 'ACTION_COUNT', 'SWITCH_CASES', 'VARIABLE_COUNT', // DSL039-DSL042
             'FOREACH_CONCURRENCY', 'RETRY_POLICY', 'UNTIL_COUNT', 'UNTIL_TIMEOUT', // DSL043
             'RESPONSE_KIND', 'RECURRENCE', 'RECURRENCE_SCHEDULE', // DSL044, DSL045
+            'FLOW_DESCRIPTION_LENGTH', // DSL055
             // Not EXPR_ARG_COUNT / EXPR_ARG_TYPE: DSL049 sees only ctx.eval literals, not
             // expressions written as plain parameter strings.
+            // Not EXPR_SYNTAX / EXPR_NESTED_AT: DSL033 and DSL053 see ctx.eval literals only, and an
+            // error from them stops this pass anyway. What is left is an expression the transformer
+            // put together into something invalid (JSON.stringify({ ... }) compiles to
+            // "@string({ ... })"), which the cloud refuses to save.
+            // Not VARIABLE_SELF_REFERENCE: DSL054 does not follow every way a value can read a variable.
             // Not EXPR_RUNAFTER_PATH / EXPR_SELF_REFERENCE: DSL048 skips what it can't resolve, and an
             // error from it stops this pass anyway, so the IR check only reports what DSL048 missed.
           ]);

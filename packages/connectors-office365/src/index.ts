@@ -9,7 +9,13 @@
  */
 
 import type { BaseConnector, RunContext } from '@flowforger/engine';
-import { BaseHttpClient, parseStringList, HttpError } from '@flowforger/connectors-shared';
+import {
+  BaseHttpClient,
+  parseStringList,
+  HttpError,
+  findUndefinedCloudParameters,
+  undefinedCloudParameterMessage,
+} from '@flowforger/connectors-shared';
 
 export interface Office365ConnectorOptions {
   /** Microsoft Graph API access token */
@@ -278,6 +284,14 @@ export class Office365Connector extends BaseHttpClient implements BaseConnector 
       throw new Error(`Office365Connector: unknown operation '${operation}'`);
     }
     const raw = (inputs && typeof inputs === 'object' ? inputs : {}) as Record<string, unknown>;
+
+    // A parameter the cloud operation does not define makes Power Automate refuse the flow on
+    // save, so it must not work here either (only operations in the cloud parameter catalog are
+    // checked: SendEmailV2 and SharedMailboxSendEmailV2 have no IsHtml, their body is always HTML).
+    const checked = findUndefinedCloudParameters('office365', operation, Object.keys(raw));
+    if (checked && checked.undefined.length > 0) {
+      throw new Error(checked.undefined.map((p) => undefinedCloudParameterMessage(checked.operation, p)).join(' '));
+    }
 
     switch (cloudOp) {
       // ============= Email =============

@@ -2,11 +2,12 @@
  * Example: Dataverse — Custom Actions (Bound and Unbound)
  *
  * Invokes Dataverse custom actions: bound (operate on a specific record like
- * CalculatePrice / WinOpportunity) and unbound (global like WhoAmI or custom
- * organization-level actions).
+ * CalculatePrice / WinOpportunity) and unbound (custom organization-level actions).
  *
  * actionName is sent verbatim: a bound action needs the
  * `Microsoft.Dynamics.CRM.` namespace prefix, an unbound one must not have it.
+ * An action's own parameters go under `item`. Functions such as WhoAmI are not
+ * actions: Power Automate refuses to save one under "Perform an unbound action".
  */
 
 @Flow('dv-custom-actions')
@@ -26,29 +27,27 @@ class DvCustomActions {
       recordId: ctx.variables('opportunityId'),
       // Bound actions are namespaced; without the prefix the Web API answers 404.
       actionName: 'Microsoft.Dynamics.CRM.CalculatePrice',
-      DiscountPercentage: 10,
+      // An action's own parameters go under item (compiled to item/DiscountPercentage)
+      item: { DiscountPercentage: 10 },
     });
 
     await ctx.connectors.dataverse.PerformBoundAction('WinOpportunityAction', {
       entityName: 'opportunities',
       recordId: ctx.variables('opportunityId'),
       actionName: 'Microsoft.Dynamics.CRM.WinOpportunity',
-      Status: 3,
-      OpportunityClose: {
-        subject: 'Won the deal',
-        actualrevenue: 100000,
-        actualend: '2025-12-31',
+      item: {
+        Status: 3,
+        OpportunityClose: {
+          subject: 'Won the deal',
+          actualrevenue: 100000,
+          actualend: '2025-12-31',
+        },
       },
-    });
-
-    await ctx.connectors.dataverse.PerformUnboundAction('RetrieveCurrentUserAction', {
-      actionName: 'WhoAmI',
     });
 
     await ctx.connectors.dataverse.PerformUnboundAction('CustomGlobalAction', {
       actionName: 'new_CustomGlobalAction',
-      InputParam1: 'test value',
-      InputParam2: 42,
+      item: { InputParam1: 'test value', InputParam2: 42 },
     });
   }
 

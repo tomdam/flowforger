@@ -18,7 +18,7 @@ export const office365Metadata: ConnectorMetadata = connector(
   'Microsoft Graph connector for working with emails, calendar events, and contacts.',
   [
     // ============= Email Operations =============
-    operation('SendEmail', 'Send an email message (cloud id SendEmailV2; emailMessage/To, Subject, Body, Cc, Bcc, Importance, Attachments).', [
+    operation('SendEmail', 'Send an email message. Compiled as written: the deprecated cloud id SendEmail (emailMessage/To, Subject, Body, Cc, Bcc, Importance, Attachments, IsHtml). The current operation is SendEmailV2, whose body is always HTML: it has no IsHtml, and Power Automate refuses a flow that passes it.', [
       param('actionName', 'string', 'Unique name for this action'),
       param('params', 'SendEmailParams', 'Operation parameters'),
     ], { category: 'Email', examples: [`ctx.connectors.office365.SendEmail('SendNotification', {\n  to: 'user@example.com',\n  subject: 'Hello',\n  body: '<p>Email body</p>',\n  isHtml: true\n});`] }),

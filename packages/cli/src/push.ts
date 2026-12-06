@@ -8,7 +8,7 @@
  * Which live flow is targeted is decided by `resolveFlowTarget`
  * (./flow-target.ts), shared with `flowforger diff`.
  */
-import type { FlowForgerConfig } from '@flowforger/ir';
+import { MAX_FLOW_DESCRIPTION_LENGTH, flowDescriptionTooLongMessage, toFlowRecordDescription, type FlowForgerConfig } from '@flowforger/ir';
 import { resolveFlowTarget, PushError, type FlowLookupClient } from './flow-target.js';
 import { diffDefinitions, liveOnlyNames } from './definition-diff.js';
 
@@ -29,7 +29,10 @@ export interface PushInput {
   clientdata: string;
   /** IR name for a .ts source, or --name for a .json source. */
   flowName?: string;
-  /** Flow-level description, used only when creating. */
+  /**
+   * Flow-level description. Written to the workflow record only when creating, and then cut to
+   * the 1024 characters the record may hold (a record created with more never activates).
+   */
   description?: string;
   explicitId?: string;
   decoratorWorkflowId?: string;
@@ -92,6 +95,11 @@ export async function runPush(
     );
   }
 
+  // The definition keeps a longer description, but the designer can then no longer save the flow.
+  if (description && description.length > MAX_FLOW_DESCRIPTION_LENGTH) {
+    log(`WARNING: ${flowDescriptionTooLongMessage(description.length)}`);
+  }
+
   // --create skips the lookup and goes straight to creating.
   const target = input.create ? null : await resolveFlowTarget(client, input, log);
 
@@ -109,7 +117,7 @@ export async function runPush(
   }
 
   const created = await client.createFlow(
-    { name: flowName!, clientdata, ...(description ? { description } : {}) },
+    { name: flowName!, clientdata, ...(description ? { description: toFlowRecordDescription(description) } : {}) },
     { solutionUniqueName: solution },
   );
   return { action: 'created', workflowId: created.workflowid, name: flowName!, solution, lookedUp: !input.create };

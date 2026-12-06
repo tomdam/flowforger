@@ -1,5 +1,5 @@
 import type { FlowIR, Node } from '@flowforger/ir';
-import { DESCRIPTION_OVERFLOW_METADATA_KEY, MAX_ACTION_DESCRIPTION_LENGTH } from '@flowforger/ir';
+import { DESCRIPTION_OVERFLOW_METADATA_KEY, MAX_ACTION_DESCRIPTION_LENGTH, MAX_FLOW_DESCRIPTION_LENGTH, flowDescriptionTooLongMessage } from '@flowforger/ir';
 import { collectExpressionIssues } from './expressions.js';
 import { collectIrPlacementIssues, collectLogicAppsPlacementIssues } from './placement.js';
 import { collectIrStructureIssues, collectLogicAppsStructureIssues } from './structure.js';
@@ -25,9 +25,9 @@ export interface ValidationResult {
  * Power Automate refuses to save an action or trigger description over 256 characters
  * ("exceeded the length limit: maximum '256'"). The emitter never writes one (it stores a longer
  * description as an excerpt plus the full text in metadata), so this only fires on hand-written
- * Logic Apps JSON. The flow-level description has no limit, and the cloud does not parse
- * descriptions as expressions: "@{...}" or a leading "@" in one is saved as is
- * (conformance/save-rules/descriptions.mjs).
+ * Logic Apps JSON. The flow-level description has its own limit (collectFlowDescriptionIssues),
+ * and the cloud does not parse descriptions as expressions: "@{...}" or a leading "@" in one is
+ * saved as is (conformance/save-rules/descriptions.mjs).
  */
 function collectDescriptionLengthIssues(node: any, path: string, what: string): ValidationIssue[] {
   const description = node?.description;
@@ -40,8 +40,26 @@ function collectDescriptionLengthIssues(node: any, path: string, what: string): 
   }];
 }
 
+/**
+ * A flow's description is limited to 1024 characters, but the limit is on the workflow row's
+ * `description` column: a save that writes only clientdata keeps a longer
+ * `definition.description`, while the designer (which writes both) and the Power Automate API
+ * then refuse to save the flow (MAX_FLOW_DESCRIPTION_LENGTH in @flowforger/ir has the measured
+ * verdicts). A warning, because the flow deploys; nothing shortens the text for the author.
+ */
+function collectFlowDescriptionIssues(description: unknown, path: string): ValidationIssue[] {
+  if (typeof description !== 'string' || description.length <= MAX_FLOW_DESCRIPTION_LENGTH) return [];
+  return [{
+    level: 'warning',
+    code: 'FLOW_DESCRIPTION_LENGTH',
+    message: flowDescriptionTooLongMessage(description.length),
+    path,
+  }];
+}
+
 export function validateFlowIR(ir: FlowIR): ValidationResult {
   const issues: ValidationIssue[] = [];
+  issues.push(...collectFlowDescriptionIssues(ir.description, 'description'));
   if (!ir.name || typeof ir.name !== 'string') {
     issues.push({ level: 'error', code: 'IR_NAME', message: 'Flow name is required' });
   }
@@ -279,6 +297,9 @@ export function validateLogicApps(def: any): ValidationResult {
       issues.push({ level: 'warning', code: 'TRIGGER_TYPE', message: `Trigger "${triggerName}" is missing "type" property`, path: `definition.triggers.${triggerName}` });
     }
   }
+
+  // The flow description: at most 1024 characters, or the designer cannot save the flow
+  issues.push(...collectFlowDescriptionIssues(definition.description, 'definition.description'));
 
   // Action and trigger descriptions (notes) anywhere in the definition tree: at most 256 characters
   for (const triggerName of triggerKeys) {

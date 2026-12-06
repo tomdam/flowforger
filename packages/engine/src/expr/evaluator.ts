@@ -13,7 +13,7 @@
 
 import type { RunContext } from '../index.js';
 import type { ExprNode, PathSeg } from '@flowforger/expressions';
-import { walkCalls, tryParseExpression, parseTemplate, KNOWN_FUNCTIONS, argumentCountMessage } from '@flowforger/expressions';
+import { walkCalls, tryParseExpression, parseTemplate, KNOWN_FUNCTIONS, argumentCountMessage, strayAtSigns } from '@flowforger/expressions';
 import { ExpressionError, findKey, isPlainObject, toText, typeName } from './values.js';
 
 export interface FnContext {
@@ -161,7 +161,19 @@ function hasUnknownFunction(node: ExprNode): string | null {
 
 let warnedEmptyRegistry = false;
 
-function evaluateExpressionString(e: string, ctx: RunContext): TryResult {
+/** What kind of text an expression is, for the '@' check: an If condition allows more (strayAtSigns). */
+export type ExpressionKind = 'expression' | 'condition';
+
+/**
+ * An '@' inside an expression (`@concat(@length(x))`, `@{@concat('a')}`): the cloud refuses to save
+ * the flow, so the action fails here with the cloud's message instead of working locally only.
+ */
+function strayAtError(text: string, kind: 'expression' | 'segment' | 'condition'): ExpressionError | undefined {
+  const [first] = strayAtSigns(text, kind);
+  return first && new ExpressionError(`${first.message} Power Automate refuses to save a flow with an '@' inside an expression; remove the inner '@'.`);
+}
+
+function evaluateExpressionString(e: string, ctx: RunContext, kind: ExpressionKind = 'expression'): TryResult {
   if (registry.size === 0 && !warnedEmptyRegistry) {
     warnedEmptyRegistry = true;
     console.error(
@@ -172,6 +184,10 @@ function evaluateExpressionString(e: string, ctx: RunContext): TryResult {
   }
   const node = tryParseExpression(e);
   if (!node) return { ok: false, reason: 'parse-error' };
+  if (e.startsWith('@')) {
+    const stray = strayAtError(e, kind);
+    if (stray) return { ok: false, reason: 'stray-at', error: stray };
+  }
   const unknown = hasUnknownFunction(node);
   if (unknown) return { ok: false, reason: `unknown-function:${unknown}`, error: unknownFunctionError(unknown) };
   try {
@@ -199,6 +215,8 @@ function evaluateTemplatePiece(e: string, ctx: RunContext): TryResult {
   const parts = parseTemplate(e);
   for (const part of parts) {
     if (part.kind !== 'expr') continue;
+    const stray = strayAtError(part.raw, 'segment');
+    if (stray) return { ok: false, reason: 'stray-at', error: stray };
     const unknown = hasUnknownFunction(part.node);
     if (unknown) return { ok: false, reason: `unknown-function:${unknown}`, error: unknownFunctionError(unknown) };
   }
@@ -221,7 +239,7 @@ function evaluateTemplatePiece(e: string, ctx: RunContext): TryResult {
  * Legacy-compatible evaluation entry: expressions, whole-string @{...},
  * mixed templates, and bare literals. ok:false means "not handled — fall back".
  */
-export function tryEvaluate(expression: string, ctx: RunContext): TryResult {
+export function tryEvaluate(expression: string, ctx: RunContext, kind: ExpressionKind = 'expression'): TryResult {
   const e = String(expression).trim();
   if (!e) return { ok: false, reason: 'empty' };
   // A leading '@@' escapes the '@': the rest is literal text.
@@ -231,7 +249,7 @@ export function tryEvaluate(expression: string, ctx: RunContext): TryResult {
     return evaluateTemplate(e, ctx);
   }
   if (e.startsWith('@')) {
-    return evaluateExpressionString(e, ctx);
+    return evaluateExpressionString(e, ctx, kind);
   }
   // No leading '@': mixed template, bare call (legacy accepts calls without '@'),
   // or a literal. Mirrors evaluateParams' dispatch.

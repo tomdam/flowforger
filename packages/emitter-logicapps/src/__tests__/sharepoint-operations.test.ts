@@ -189,6 +189,47 @@ describe('SharePoint parameter emission', () => {
     });
   });
 
+  // Each flat spelling below is refused by the cloud on save, and its prefixed form accepted
+  // (conformance/save-rules/connector-params.mjs and connector-params-open.mjs).
+  it('prefixes the flat copy/move spellings', () => {
+    const file = emitAction('CopyFile', {
+      dataset: SITE, sourceFileId: 'FILE-ID', destinationDataset: SITE, destinationFolderPath: '/Archive', nameConflictBehavior: 2,
+    }).parameters;
+    assert.deepEqual(file, {
+      dataset: SITE,
+      'parameters/sourceFileId': 'FILE-ID',
+      'parameters/destinationDataset': SITE,
+      'parameters/destinationFolderPath': '/Archive',
+      'parameters/nameConflictBehavior': 2,
+    });
+    const folder = emitAction('MoveFolderAsync', { dataset: SITE, sourceFolderId: 'FOLDER-ID', destinationFolderPath: '/Archive' }).parameters;
+    assert.deepEqual(Object.keys(folder), ['dataset', 'parameters/sourceFolderId', 'parameters/destinationFolderPath']);
+  });
+
+  it('renames fileId to id on GetFileMetadata', () => {
+    assert.deepEqual(emitAction('GetFileMetadata', { dataset: SITE, fileId: 'FILE-ID' }).parameters, { dataset: SITE, id: 'FILE-ID' });
+  });
+
+  it('prefixes the check-in comment and type, and the GrantAccess email body', () => {
+    assert.deepEqual(
+      emitAction('CheckInFile', { dataset: SITE, table: LIST, id: 7, comment: 'done', checkInType: 1 }).parameters,
+      { dataset: SITE, table: LIST, id: 7, 'parameter/comment': 'done', 'parameter/checkinType': 1 },
+    );
+    const grant = emitAction('GrantAccess', { dataset: SITE, table: LIST, id: 7, recipients: 'a@b.c', roleValue: 'role:1073741826', emailBody: 'hi' }).parameters;
+    assert.equal(grant['parameter/emailBody'], 'hi');
+    assert.ok(!('emailBody' in grant));
+  });
+
+  it('nests the sharing link options under permission/ and addresses approval by id', () => {
+    assert.deepEqual(
+      emitAction('CreateSharingLink', { dataset: SITE, table: LIST, itemId: 7, linkType: 'view', scope: 'anonymous', expirationDateTime: '2030-01-01' }).parameters,
+      { dataset: SITE, table: LIST, id: 7, 'permission/type': 'view', 'permission/scope': 'anonymous', 'permission/expirationDateTime': '2030-01-01' },
+    );
+    const approval = emitAction('SetContentApprovalStatus', { dataset: SITE, table: LIST, itemId: 7, approvalAction: 'Approve', comments: 'ok' });
+    assert.equal(approval.host.operationId, 'SetApprovalStatus');
+    assert.deepEqual(approval.parameters, { dataset: SITE, table: LIST, id: 7, approvalAction: 'Approve', comments: 'ok' });
+  });
+
   it('uses the singular parameter/ prefix for GrantAccess', () => {
     const p = emitAction('GrantAccess', {
       dataset: SITE,

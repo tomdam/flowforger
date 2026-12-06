@@ -12,32 +12,39 @@ class SharePoint_Grant_Access {
     // In a production flow, prefer a flow parameter bound to an environment
     // variable (ctx.parameters("...")), or values passed in via the trigger payload.
     let siteUrl = "https://contoso.sharepoint.com/sites/MySite";
-    let fileId = "b8c2e5f7-3456-4a7b-9012-3c4d5e6f7a8b";
+    // Sharing and approval operations address a file or folder by its library item:
+    // the library's list GUID (table) and the item's ID in it (id).
+    let libraryId = "aaaaaaaa-1111-2222-3333-444444444444";
+    let itemId = 12;
     let recipientEmail = "user@contoso.com";
 
+    // The role is a SharePoint role id: role:1073741826 = can view, role:1073741827 = can edit.
     await ctx.connectors.sharepoint.GrantAccess("GrantViewAccessToUser", {
       dataset: ctx.variables("siteUrl"),
-      itemId: ctx.variables("fileId"),
-      recipients: ctx.variables("recipientEmail"),
-      roleValue: "view",
-      sendEmail: true,
-      emailSubject: "Document shared with you",
-      emailBody: "I've shared this document with you. Please review at your earliest convenience."
+      table: ctx.variables("libraryId"),
+      id: ctx.variables("itemId"),
+      'parameter/recipients': ctx.variables("recipientEmail"),
+      'parameter/roleValue': "role:1073741826",
+      'parameter/emailBody': "I've shared this document with you. Please review at your earliest convenience.",
+      'parameter/sendEmail': true
     });
+    // Several recipients are separated by semicolons.
     await ctx.connectors.sharepoint.GrantAccess("GrantEditAccessToMultipleUsers", {
       dataset: ctx.variables("siteUrl"),
-      itemId: ctx.variables("fileId"),
-      recipients: "user1@contoso.com;user2@contoso.com;user3@contoso.com",
-      roleValue: "edit",
-      sendEmail: true,
-      requireSignIn: true
+      table: ctx.variables("libraryId"),
+      id: ctx.variables("itemId"),
+      'parameter/recipients': "user1@contoso.com;user2@contoso.com;user3@contoso.com",
+      'parameter/roleValue': "role:1073741827",
+      'parameter/sendEmail': true
     });
-    await ctx.connectors.sharepoint.GrantAccess("GrantOwnerAccess", {
+    // Without a notification mail
+    await ctx.connectors.sharepoint.GrantAccess("GrantEditAccessQuietly", {
       dataset: ctx.variables("siteUrl"),
-      itemId: ctx.variables("fileId"),
-      recipients: "admin@contoso.com",
-      roleValue: "owner",
-      sendEmail: false
+      table: ctx.variables("libraryId"),
+      id: ctx.variables("itemId"),
+      'parameter/recipients': "admin@contoso.com",
+      'parameter/roleValue': "role:1073741827",
+      'parameter/sendEmail': false
     });
   }
 

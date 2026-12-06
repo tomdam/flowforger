@@ -516,6 +516,22 @@ function getExpressionOptions(variableMap?: VariableNameMap): ParseExpressionOpt
   };
 }
 
+/**
+ * Formats a value in which `item()` is the row of the action itself: a Select map, the
+ * columns of a table. Inside a loop, `item()` anywhere else is the loop's current item and is
+ * written as the loop variable; here it must stay `ctx.item()`, or the saved flow reads the
+ * loop item where it should read the row. `items('Loop')` is still the loop variable.
+ */
+function formatRowValue(value: any, indent: string, variableMap?: VariableNameMap): string {
+  const loopVar = currentLoopVarName;
+  currentLoopVarName = undefined;
+  try {
+    return formatValue(value, indent, variableMap);
+  } finally {
+    currentLoopVarName = loopVar;
+  }
+}
+
 /** Words a loop variable cannot be named: JS/TS reserved words, and `ctx`. */
 const RESERVED_IDENTIFIERS = new Set([
   'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger', 'default', 'delete', 'do', 'else',
@@ -1488,7 +1504,7 @@ function generateActionStatement(node: ActionNode, indent: string, previousActio
       if (runAfterTags || node.runtimeConfiguration || node.trackedProperties || node.description || node.metadata) {
         lines.push(`${indent}${buildJSDocComment(name, { runAfter: node.runAfter, previousActionName, indent, runtimeConfiguration: node.runtimeConfiguration, trackedProperties: node.trackedProperties, description: node.description, metadata: node.metadata, includeAction: false })}`);
       }
-      lines.push(`${indent}await ctx.select("${escapeString(name)}", ${formatValue(from, indent, variableMap)}, ${formatValue(select, indent, variableMap)});`);
+      lines.push(`${indent}await ctx.select("${escapeString(name)}", ${formatValue(from, indent, variableMap)}, ${formatRowValue(select, indent, variableMap)});`);
       break;
     }
 
@@ -1507,7 +1523,7 @@ function generateActionStatement(node: ActionNode, indent: string, previousActio
       const from = inputs.from;
       const columns = inputs.columns;
       const args: string[] = [`"${escapeString(name)}"`, formatValue(from, indent, variableMap)];
-      if (columns) args.push(formatValue(columns, indent, variableMap));
+      if (columns) args.push(formatRowValue(columns, indent, variableMap));
       const runAfterTags = generateRunAfterTags(node.runAfter, previousActionName, indent);
       if (runAfterTags || node.runtimeConfiguration || node.trackedProperties || node.description || node.metadata) {
         lines.push(`${indent}${buildJSDocComment(name, { runAfter: node.runAfter, previousActionName, indent, runtimeConfiguration: node.runtimeConfiguration, trackedProperties: node.trackedProperties, description: node.description, metadata: node.metadata, includeAction: false })}`);
@@ -1520,7 +1536,7 @@ function generateActionStatement(node: ActionNode, indent: string, previousActio
       const from = inputs.from;
       const columns = inputs.columns;
       const args: string[] = [`"${escapeString(name)}"`, formatValue(from, indent, variableMap)];
-      if (columns) args.push(formatValue(columns, indent, variableMap));
+      if (columns) args.push(formatRowValue(columns, indent, variableMap));
       const runAfterTags = generateRunAfterTags(node.runAfter, previousActionName, indent);
       if (runAfterTags || node.runtimeConfiguration || node.trackedProperties || node.description || node.metadata) {
         lines.push(`${indent}${buildJSDocComment(name, { runAfter: node.runAfter, previousActionName, indent, runtimeConfiguration: node.runtimeConfiguration, trackedProperties: node.trackedProperties, description: node.description, metadata: node.metadata, includeAction: false })}`);

@@ -14,6 +14,14 @@ describe('params flatten/unflatten round trip', () => {
     assert.deepStrictEqual(flattenParams(nested), flat);
   });
 
+  it("keeps 'permission/type' flat: an object with a type key is never flattened again", () => {
+    // SharePoint CreateSharingLink, as the designer writes it
+    const flat = { dataset: 'https://x', id: 7, 'permission/type': 'view', 'permission/scope': 'organization' };
+    const nested = unflattenParams(flat);
+    assert.deepStrictEqual(nested, { dataset: 'https://x', id: 7, 'permission/type': 'view', permission: { scope: 'organization' } });
+    assert.deepStrictEqual(flattenParams(nested), flat);
+  });
+
   it("keeps a path flat when a segment would not flatten again ('item/@odata.id', dashed keys)", () => {
     const flat = { 'item/@odata.id': 'https://org/api/data/v9.1/accounts(1)', 'item/Some-Field': 'v', 'item/name': 'x' };
     const nested = unflattenParams(flat);

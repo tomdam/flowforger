@@ -32,27 +32,37 @@ class SharePoint_Content_Approval_Workflow {
     /** @action InitializeLibraryId */
     let libraryId: string = ctx.triggerBody().libraryId;
     /** @action InitializeItemId */
-    let itemId: string = ctx.triggerBody().itemId;
-    await ctx.connectors.sharepoint.GetContentApprovalStatus("GetCurrentApprovalStatus", {
+    let itemId: number = ctx.triggerBody().itemId;
+    // A library with content approval on returns the status with the file's properties:
+    // {ModerationStatus} (Pending, Approved, Denied) and {ModerationComment}.
+    await ctx.connectors.sharepoint.GetFileItem("GetCurrentApprovalStatus", {
       dataset: ctx.variables('siteUrl'),
       table: ctx.variables('libraryId'),
-      itemId: ctx.variables('itemId')
+      id: ctx.variables('itemId'),
+    });
+    // An action that changes a file's status needs the file's current ETag.
+    await ctx.connectors.sharepoint.GetFileMetadata("GetCurrentETag", {
+      dataset: ctx.variables('siteUrl'),
+      id: ctx.body('GetCurrentApprovalStatus')?.['{Identifier}']
     });
     await ctx.compose("LogCurrentStatus", {
       message: "Current approval status retrieved",
-      itemId: ctx.body('GetCurrentApprovalStatus').Id,
-      title: ctx.body('GetCurrentApprovalStatus').Title,
-      currentStatus: ctx.body('GetCurrentApprovalStatus').approvalStatusText,
-      moderationComments: ctx.body('GetCurrentApprovalStatus')._ModerationComments
+      itemId: ctx.body('GetCurrentApprovalStatus')?.['ID'],
+      name: ctx.body('GetCurrentApprovalStatus')?.['{FilenameWithExtension}'],
+      currentStatus: ctx.body('GetCurrentApprovalStatus')?.['{ModerationStatus}'],
+      moderationComments: ctx.body('GetCurrentApprovalStatus')?.['{ModerationComment}']
     });
+    // A Pending item can be approved or rejected. Any other pair of status and action is
+    // refused by the connector (or does nothing, when the status is already the wanted one).
     /** @action CheckActionType */
     if ((ctx.triggerBody().action === 'Approved')) {
-      await ctx.connectors.sharepoint.SetContentApprovalStatus("ApproveItem", {
+      await ctx.connectors.sharepoint.SetApprovalStatus("ApproveItem", {
         dataset: ctx.variables('siteUrl'),
         table: ctx.variables('libraryId'),
-        itemId: ctx.variables('itemId'),
-        approvalStatus: "Approved",
-        comments: (ctx.triggerBody().comments ?? 'Approved via automated workflow')
+        id: ctx.variables('itemId'),
+        approvalAction: "Approve",
+        comments: (ctx.triggerBody().comments ?? 'Approved via automated workflow'),
+        entityTag: ctx.body('GetCurrentETag')?.['ETag']
       });
       await ctx.compose("ApprovalSuccess", {
         status: "Approved",
@@ -61,12 +71,13 @@ class SharePoint_Content_Approval_Workflow {
         comments: ctx.triggerBody().comments
       });
     } else {
-      await ctx.connectors.sharepoint.SetContentApprovalStatus("RejectItem", {
+      await ctx.connectors.sharepoint.SetApprovalStatus("RejectItem", {
         dataset: ctx.variables('siteUrl'),
         table: ctx.variables('libraryId'),
-        itemId: ctx.variables('itemId'),
-        approvalStatus: "Rejected",
-        comments: (ctx.triggerBody().comments ?? 'Rejected via automated workflow')
+        id: ctx.variables('itemId'),
+        approvalAction: "Reject",
+        comments: (ctx.triggerBody().comments ?? 'Rejected via automated workflow'),
+        entityTag: ctx.body('GetCurrentETag')?.['ETag']
       });
       await ctx.compose("RejectionSuccess", {
         status: "Rejected",
@@ -75,18 +86,18 @@ class SharePoint_Content_Approval_Workflow {
         comments: ctx.triggerBody().comments
       });
     }
-    await ctx.connectors.sharepoint.GetContentApprovalStatus("VerifyFinalStatus", {
+    await ctx.connectors.sharepoint.GetFileItem("VerifyFinalStatus", {
       dataset: ctx.variables('siteUrl'),
       table: ctx.variables('libraryId'),
-      itemId: ctx.variables('itemId')
+      id: ctx.variables('itemId'),
     });
     await ctx.compose("WorkflowSummary", {
       workflowCompleted: ctx.utcNow(),
       itemId: ctx.variables('itemId'),
-      finalStatus: ctx.body('VerifyFinalStatus').approvalStatusText,
-      previousStatus: ctx.body('GetCurrentApprovalStatus').approvalStatusText,
+      finalStatus: ctx.body('VerifyFinalStatus')?.['{ModerationStatus}'],
+      previousStatus: ctx.body('GetCurrentApprovalStatus')?.['{ModerationStatus}'],
       actionTaken: ctx.triggerBody().action,
-      comments: ctx.body('VerifyFinalStatus')._ModerationComments
+      comments: ctx.body('VerifyFinalStatus')?.['{ModerationComment}']
     });
   }
 

@@ -2,7 +2,7 @@
 
 This connector lets the [FlowForger engine](https://www.npmjs.com/package/@flowforger/engine) execute SharePoint connector actions when running Power Automate flows locally — the same operations and parameter shapes Power Automate uses in the cloud, so a flow tested locally behaves the same after deployment.
 
-It talks to the **SharePoint REST API** (`_api/web/...`) using Power Automate's parameter format (`dataset` = site URL, `table` = list GUID) and supports OData query parameters (`$filter`, `$top`, `$orderby`, `$select`, `$expand`).
+It talks to the **SharePoint REST API** (`_api/web/...`) using Power Automate's parameter format (`dataset` = site URL, `table` = list GUID) and takes the parameters each cloud operation defines. "Get items" and "Get files (properties only)" take `$filter`, `$orderby`, `$top`, `folderPath`, `viewScopeOption` and `view`; they have no `$select`, `$expand` or `$skip` in the cloud (Power Automate refuses such a flow on save), so the connector refuses those too. It builds its own `$select`/`$expand` to return lookup and person columns the way the cloud connector does.
 
 > **Authentication note:** SharePoint requires a **SharePoint-specific token** (audience `https://<tenant>.sharepoint.com`), *not* a Microsoft Graph token. With `flowforger run --auth` this is handled for you.
 

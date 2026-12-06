@@ -152,8 +152,11 @@ export const DiagnosticCodes = {
     code: 'DSL017',
     severity: 'error' as DiagnosticSeverity,
     message: "Missing 'await' on action call",
-    format: (callText: string) =>
-      `Action call '${callText}' is missing 'await' and will be omitted from the compiled flow. Add 'await' before the call.`,
+    // `expressionForm`: the call sits inside another expression, where 'await' is not the fix.
+    format: (callText: string, expressionForm?: string) =>
+      expressionForm
+        ? `'${callText}' is an action call, so it cannot be used as a value inside an expression. ${expressionForm}`
+        : `Action call '${callText}' is missing 'await' and will be omitted from the compiled flow. Add 'await' before the call.`,
   },
 
   // Return Statement in Action Method (DSL018)
@@ -453,6 +456,48 @@ export const DiagnosticCodes = {
     severity: 'error' as DiagnosticSeverity,
     message: 'TypeScript syntax error: {0}',
     format: (tsMessage: string) => `TypeScript syntax error: ${tsMessage}`,
+  },
+
+  // A connector parameter the cloud operation does not define (DSL052)
+  DSL052: {
+    code: 'DSL052',
+    severity: 'error' as DiagnosticSeverity,
+    message: "The cloud operation does not define the parameter '{0}'",
+    format: (cloudMessage: string) => cloudMessage,
+  },
+
+  // ctx.eval('@…') inside another expression (DSL053)
+  DSL053: {
+    code: 'DSL053',
+    severity: 'error' as DiagnosticSeverity,
+    message: "ctx.eval('@…') inside {0}",
+    format: (where: string, access?: string) =>
+      access
+        ? `A property or method access on ctx.eval('@…') compiles to a broken value: "@@body('X')?['a']", which Power Automate saves as that literal text and never evaluates, ` +
+          `or "@length(@body('X'))", which it refuses to save. ctx.eval returns its text as written, so it is only for a whole value. ` +
+          `Put the access inside the eval text (ctx.eval(\`@body('X')?['a']\`)) or use typed helpers (ctx.body('X')?.a).`
+        : `ctx.eval('@…') inside ${where} puts an '@' inside the compiled expression (for example "@{@if(...)}" or "@concat(@length(...))"), ` +
+          `which Power Automate refuses to save ("the string character '@' at position '0' is not expected"). ` +
+          `ctx.eval returns its text as written, so it is only for a whole value. Inside another expression use typed helpers, ` +
+          `for example \`\${ctx.if(ctx.empty(x), '-', x.join(', '))}\`, or write the whole value as one ctx.eval.`,
+  },
+
+  // A variable update whose value reads the variable itself (DSL054)
+  DSL054: {
+    code: 'DSL054',
+    severity: 'error' as DiagnosticSeverity,
+    message: "'{0}' is updated with a value that reads '{0}'",
+    format: (name: string, fix: string) =>
+      `'${name}' is updated with a value that reads '${name}' itself. Power Automate refuses to save the flow ` +
+      `("Self reference is not supported when updating the value of variable '${name}'"). ${fix}`,
+  },
+
+  // A flow description over 1024 characters (DSL055)
+  DSL055: {
+    code: 'DSL055',
+    severity: 'warning' as DiagnosticSeverity,
+    message: 'The flow description is longer than 1024 characters',
+    format: (irMessage: string) => irMessage,
   },
 } as const;
 

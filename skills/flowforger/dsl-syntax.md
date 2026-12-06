@@ -665,12 +665,47 @@ await ctx.connectors.sharepoint.HttpRequest('Call', {
   'parameters/uri': ctx.eval(`_api/web/lists(guid'@{triggerBody()?['ListId']}')/items`)
 }, 'shared_sharepointonline');
 
-// ✅ Array variable append — @expr (no braces) preserves the array:
-myArray = ctx.eval(`@union(variables('myArray'), createArray(items('MyLoop')))`);
+// ✅ Array value — @expr (no braces) preserves the array:
+allIds = ctx.eval(`@union(outputs('Ids_A'), outputs('Ids_B'))`);
 
 // ❌ WRONG — @{...} converts the array to a string:
-myArray = ctx.eval(`@{union(variables('myArray'), createArray(items('MyLoop')))}`);
+allIds = ctx.eval(`@{union(outputs('Ids_A'), outputs('Ids_B'))}`);
 ```
+
+### `ctx.eval('@…')` is a whole value, never part of another expression
+
+`ctx.eval()` returns its text exactly as written, including the `@`. Used as a whole value (an action input, an assigned value, an object property, an `if` condition, a loop source) that is what Power Automate expects. Put inside a template literal, a typed helper, a `+`, a `!`, a `? :` or a `??`, the `@` lands **inside** the compiled expression, and Power Automate refuses to save the flow:
+
+```
+TemplateValidationError: The template language expression '@if(...)' is not valid:
+the string character '@' at position '0' is not expected.
+```
+
+An `@` starts an expression and is never part of one: the cloud refuses it before an argument (`@concat(@length(x))`), before an index, and anywhere inside `@{...}`, also right after the brace (`@{@concat('a')}`). Measured in `conformance/save-rules/expressions.mjs` (the `at-*` cases). An `@` inside a string literal is text and is fine (`@concat('a@b.c')`).
+
+```typescript
+// ❌ Compiles to "Names: @{@if(empty(outputs('Items')), '-', join(outputs('Items'), ', '))}": refused on save
+await ctx.compose('Text', `Names: ${ctx.eval(`@if(empty(outputs('Items')), '-', join(outputs('Items'), ', '))`)}`);
+
+// ❌ The same mistake in a helper and in a concatenation: "@concat('Total: ', @length(outputs('Items')))"
+await ctx.compose('Total', ctx.concat('Total: ', ctx.eval(`@length(outputs('Items'))`)));
+await ctx.compose('Total', 'Total: ' + ctx.eval(`@length(outputs('Items'))`));
+
+// ❌ A property access on it compiles to "@@outputs('Items')?[0]": saved, but as that literal text
+await ctx.compose('First', ctx.eval(`@outputs('Items')`)?.[0]);
+
+// ✅ Typed helpers inside the interpolation: "Names: @{if(empty(outputs('Items')), '-', join(outputs('Items'),', '))}"
+await ctx.compose('Text', `Names: ${ctx.if(ctx.empty(ctx.outputs('Items')), '-', ctx.outputs('Items').join(', '))}`);
+await ctx.compose('Total', ctx.concat('Total: ', ctx.length(ctx.outputs('Items'))));
+await ctx.compose('First', ctx.outputs('Items')?.[0]);
+
+// ✅ Or the whole value as one ctx.eval
+await ctx.compose('Text', ctx.eval(`Names: @{if(empty(outputs('Items')), '-', join(outputs('Items'), ', '))}`));
+```
+
+`flowforger validate` reports the DSL forms as **DSL053** (error), an `@` written inside the eval text itself as **DSL033**, and the compiled result as `EXPR_NESTED_AT` on IR and Logic Apps JSON. The local engine fails such an action with the cloud's message, so a flow cannot run locally and then fail to save. One exception: in an `if` condition the emitter deploys the operands of `&&`, `||`, `!` and the comparisons as separate values, so `if (ctx.eval('@length(x)') > 1)` is fine.
+
+**`ctx.join(...)` is the Join action, `arr.join(sep)` is the `join()` function.** Inside an expression, call `join` on the array: `ctx.outputs('Items').join(', ')` compiles to `join(outputs('Items'),', ')`. `ctx.join('Name', from, joinWith)` is a statement with `await`; written inside an expression it is reported as **DSL017**.
 
 ## Expression Format: `@expression` vs `@{expression}` (Critical)
 
@@ -692,12 +727,14 @@ In FlowForger DSL:
 ```typescript
 // ❌ WRONG — foreach will fail with "result is of type 'String'":
 await ctx.compose('Items', ctx.braced(ctx.union(arr1, arr2)));
-myArray = ctx.eval(`@{union(variables('myArray'), createArray(outputs('Item')))}`);
+allIds = ctx.eval(`@{union(outputs('Ids_A'), outputs('Ids_B'))}`);
 
 // ✅ CORRECT — array type preserved:
 await ctx.compose('Items', ctx.union(arr1, arr2));
-myArray = ctx.eval(`@union(variables('myArray'), createArray(outputs('Item')))`);
+allIds = ctx.eval(`@union(outputs('Ids_A'), outputs('Ids_B'))`);
 ```
+
+A value assigned to a variable must not read that same variable: `x = ctx.union(x, …)` is refused on save ("Self reference is not supported when updating the value of variable 'x'", **DSL054**). Compute the merge in a compose and assign its output, or use `x.push(item)` for one item; see [Critical Rule 11](SKILL.md#11-stay-inside-the-power-automate-definition-limits).
 
 **Rule of thumb:** Only use `@{...}` (whether via `ctx.braced()` or `ctx.eval()`) when the result is consumed as a string. For values fed into foreach loops, array variable assignments, conditions, or further array operations, use `@expression` without braces.
 

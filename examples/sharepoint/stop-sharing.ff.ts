@@ -12,11 +12,16 @@ class SharePoint_Stop_Sharing {
     // In a production flow, prefer a flow parameter bound to an environment
     // variable (ctx.parameters("...")), or values passed in via the trigger payload.
     let siteUrl = "https://contoso.sharepoint.com/sites/MySite";
-    let fileId = "b8c2e5f7-3456-4a7b-9012-3c4d5e6f7a8b";
+    // Sharing operations address a file or folder by its library item:
+    // the library's list GUID (table) and the item's ID in it (id).
+    let libraryId = "aaaaaaaa-1111-2222-3333-444444444444";
+    let itemId = 12;
 
-    await ctx.connectors.sharepoint.StopSharing("StopSharingAFile", {
+    // Deletes the item's sharing links and removes everyone with direct access except the owners.
+    await ctx.connectors.sharepoint.UnshareItem("StopSharingAFile", {
       dataset: ctx.variables("siteUrl"),
-      itemId: ctx.variables("fileId")
+      table: ctx.variables("libraryId"),
+      id: ctx.variables("itemId")
     });
   }
 

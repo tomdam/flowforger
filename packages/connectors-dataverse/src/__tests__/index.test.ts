@@ -76,16 +76,15 @@ describe('DataverseConnector OData query options', () => {
     assert.match(lastQuery(), /\$orderby=name asc/);
   });
 
-  it('ListRecords forwards $skiptoken, $count and fetchXml', async () => {
+  it('ListRecords forwards $skiptoken and fetchXml', async () => {
     await connector.invoke(
       'ListRecords',
-      { entityName: 'accounts', $skiptoken: 'tok123', $count: true, fetchXml: '<fetch/>' },
+      { entityName: 'accounts', $skiptoken: 'tok123', fetchXml: '<fetch/>' },
       ctx
     );
 
     const query = lastQuery();
     assert.match(query, /\$skiptoken=tok123/);
-    assert.match(query, /\$count=true/);
     assert.match(query, /fetchXml=<fetch\/>/);
   });
 
@@ -108,16 +107,32 @@ describe('DataverseConnector OData query options', () => {
     assert.equal(fetchCalls[0].url, `${BASE_URL}/api/data/v9.2/accounts`);
   });
 
-  it('ListRecords accepts unprefixed aliases (expand, orderby)', async () => {
-    await connector.invoke(
-      'ListRecords',
-      { entityName: 'accounts', expand: 'primarycontactid', orderby: 'name desc' },
-      ctx
-    );
+  // Measured against the cloud (conformance/save-rules/connector-params.mjs): "List rows" has no
+  // $skip, $apply or $count, and an un-prefixed spelling is not renamed by anything, so Power
+  // Automate refuses the flow on save. The local connector refuses the same names.
+  for (const [operation, params, name] of [
+    ['ListRecords', { $skip: 10 }, '$skip'],
+    ['ListRecords', { $apply: 'aggregate($count as n)' }, '$apply'],
+    ['ListRecords', { $count: true }, '$count'],
+    ['ListRows', { expand: 'primarycontactid' }, 'expand'],
+    ['ListRecords', { orderBy: 'name desc' }, 'orderBy'],
+    ['listRows', { select: 'name', top: 5 }, 'select'],
+  ] as const) {
+    it(`${operation} refuses ${name}: the cloud operation does not define it`, async () => {
+      await assert.rejects(
+        () => connector.invoke(operation, { entityName: 'accounts', ...params }, ctx),
+        (err: Error) => {
+          assert.ok(err.message.includes(`does not contain a definition for parameter '${name}'`), err.message);
+          return true;
+        },
+      );
+      assert.equal(fetchCalls.length, 0, 'nothing is sent to Dataverse');
+    });
+  }
 
-    const query = lastQuery();
-    assert.match(query, /\$expand=primarycontactid/);
-    assert.match(query, /\$orderby=name desc/);
+  it('ListRecords reads fetchxml in lower case, as the cloud does', async () => {
+    await connector.invoke('ListRecords', { entityName: 'accounts', fetchxml: '<fetch/>' }, ctx);
+    assert.match(lastQuery(), /fetchXml=<fetch\/>/);
   });
 
   it('sends a null or empty OData option as an empty value, as the cloud connector does', async () => {
@@ -278,6 +293,34 @@ describe('DataverseConnector cloud parity', () => {
     assert.deepEqual(ping, { $connectorResponse: true, statusCode: 204 });
     assert.equal(requests[1].url, `${BASE_URL}/api/data/v9.2/fft_items(${RECORD_ID})/Microsoft.Dynamics.CRM.fft_Ping`);
     assert.equal(requests[1].body, undefined);
+  });
+
+  it("rebuilds an action's nested parameter from its item/<name>/<property> keys", async () => {
+    respond = () => ({ body: null, status: 204 });
+    await connector.invoke('PerformBoundAction', {
+      entityName: 'opportunities',
+      recordId: RECORD_ID,
+      actionName: 'Microsoft.Dynamics.CRM.WinOpportunity',
+      'item/Status': 3,
+      'item/OpportunityClose/subject': 'Won',
+      'item/OpportunityClose/actualrevenue': 100,
+    }, ctx);
+    assert.deepEqual(JSON.parse(String(requests[0].body)), { Status: 3, OpportunityClose: { subject: 'Won', actualrevenue: 100 } });
+  });
+
+  it("GetRelevantRows reads the cloud's SearchRequest/<name> keys", async () => {
+    (globalThis as any).fetch = async (url: string, opts: any) => {
+      requests.push({ url, method: opts?.method, headers: opts?.headers ?? {}, body: opts?.body });
+      return { ok: true, status: 200, headers: new Map(), json: async () => ({ value: [] }), text: async () => '{"value":[]}' };
+    };
+    await connector.invoke('GetRelevantRows', {
+      'SearchRequest/search': 'Contoso',
+      'SearchRequest/top': 5,
+      'SearchRequest/entities': ['account'],
+      'SearchRequest/returntotalrecordcount': true,
+    }, ctx);
+    assert.ok(requests[0].url.endsWith('/api/search/v1.0/query'), requests[0].url);
+    assert.deepEqual(JSON.parse(String(requests[0].body)), { search: 'Contoso', entities: ['account'], top: 5, returntotalrecordcount: true });
   });
 
   // conformance/flows/dv-files.ff.ts

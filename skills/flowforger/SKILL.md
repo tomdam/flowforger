@@ -215,7 +215,7 @@ await ctx.compose('MergedItems', ctx.braced(ctx.union(array1, array2)));
 // Produces: "@{union(...)}" → STRING
 
 // ❌ WRONG — ctx.eval('@{...}') also causes string coercion:
-myArray = ctx.eval(`@{union(variables('myArray'), createArray(items('MyLoop')))}`);
+allIds = ctx.eval(`@{union(outputs('Ids_A'), outputs('Ids_B'))}`);
 // Produces SetVariable value: "@{union(...)}" → STRING, breaks array variable
 
 // ✅ CORRECT — pass the expression directly to preserve the array type:
@@ -223,9 +223,11 @@ await ctx.compose('MergedItems', ctx.union(array1, array2));
 // Produces: "@union(...)" → ARRAY
 
 // ✅ CORRECT — ctx.eval() WITHOUT braces preserves the type:
-myArray = ctx.eval(`@union(variables('myArray'), createArray(items('MyLoop')))`);
+allIds = ctx.eval(`@union(outputs('Ids_A'), outputs('Ids_B'))`);
 // Produces SetVariable value: "@union(...)" → ARRAY
 ```
+
+The value assigned to a variable must not read that same variable (`x = ctx.union(x, …)` is refused on save, see [Rule 11](#11-stay-inside-the-power-automate-definition-limits)): to add one item use `x.push(item)`, to merge into `x` compute the result in a compose first and assign its output.
 
 **The rule:** Never wrap expressions in `@{...}` when the result must remain an array, object, or number. This means:
 - Use `ctx.union(a, b)` or `ctx.eval('@union(...)')` — NOT `ctx.eval('@{union(...)}')`
@@ -233,8 +235,9 @@ myArray = ctx.eval(`@union(variables('myArray'), createArray(items('MyLoop')))`)
 - Never use `@{...}` for values that will be iterated over, assigned to array variables, parsed as JSON, or used as arrays/objects
 
 ```typescript
-// ✅ @{...} is fine here — building a display string:
-await ctx.compose('EmailList', ctx.braced(ctx.join(ctx.variables('emails'), ';')));
+// ✅ @{...} is fine here — building a display string (arr.join(sep) is the join() function;
+//    ctx.join(...) is the Join action and cannot be used inside an expression):
+await ctx.compose('EmailList', ctx.braced(ctx.variables('emails').join(';')));
 
 // ✅ @{...} is fine here — building a URI:
 await ctx.connectors.sharepoint.HttpRequest('Call', {
@@ -243,11 +246,11 @@ await ctx.connectors.sharepoint.HttpRequest('Call', {
 
 // ❌ @{...} is WRONG for array values:
 await ctx.compose('AllItems', ctx.braced(ctx.union(arr1, arr2)));
-myArray = ctx.eval(`@{union(variables('myArray'), createArray(outputs('Item')))}`);
+allIds = ctx.eval(`@{union(outputs('Ids_A'), outputs('Ids_B'))}`);
 
 // ✅ CORRECT — no @{...}, type is preserved:
 await ctx.compose('AllItems', ctx.union(arr1, arr2));
-myArray = ctx.eval(`@union(variables('myArray'), createArray(outputs('Item')))`);
+allIds = ctx.eval(`@union(outputs('Ids_A'), outputs('Ids_B'))`);
 ```
 
 ## Key Decorators
@@ -275,7 +278,7 @@ myArray = ctx.eval(`@union(variables('myArray'), createArray(outputs('Item')))`)
 | `ctx.outputs('ActionName')` | Get action outputs (Compose actions) |
 | `ctx.variables('varName')` | Get variable value |
 | `ctx.parameters('paramName')` | Get flow parameter (name must exactly match key in `ctx.flow.parameters`) |
-| `ctx.eval('@expression')` | Raw Power Automate expression — the last resort. Every function has a typed helper (`ctx.trim()`, `ctx.first()`, `ctx.sort()`, `ctx.if()`, `ctx.coalesce()`, `ctx.formatDateTime()`, …) that also takes loop variables and `ctx.item()`; see the [helper inventory](dsl-syntax.md#typed-helpers-first-ctxeval-last). Use `@expr` for type-preserving, `@{expr}` only for strings |
+| `ctx.eval('@expression')` | Raw Power Automate expression — the last resort. Every function has a typed helper (`ctx.trim()`, `ctx.first()`, `ctx.sort()`, `ctx.if()`, `ctx.coalesce()`, `ctx.formatDateTime()`, …) that also takes loop variables and `ctx.item()`; see the [helper inventory](dsl-syntax.md#typed-helpers-first-ctxeval-last). Use `@expr` for type-preserving, `@{expr}` only for strings. Only as a whole value: never inside a template literal or another helper (**DSL053**, see [dsl-syntax.md](dsl-syntax.md#expressions-with-ctxeval)) |
 | `ctx.workflow()` | Get workflow metadata |
 | `await ctx.callWorkflow('Name', ref, body)` | Call a child workflow (ref = child flow name or GUID) |
 
@@ -502,6 +505,8 @@ for (const user of ctx.body('GetUsers')?.['value'] ?? []) {
 
 Any **plain comment** (`//` or `/* */`) or `@description` text placed above an action is captured by the transformer as that action's `description` field. Power Automate caps the `description` field at **256 characters** (measured: a 257-character one is rejected on save), but the emitter handles this automatically: a longer comment is emitted as a 256-char excerpt (ending `…`) in `description`, with the **full text preserved in the action's metadata** under `flowforgerDescription`. On pull, `parseLogicAppsToIR` restores the full text (a note edited in the Power Automate designer wins over the stored full text). So long comments — including **commented-out actions kept for reference** — survive the DSL → cloud → DSL round-trip, and there is no length limit to worry about and no push/publish failure.
 
+The **flow description** (the JSDoc comment above the class, or `description` in `@Flow({ ... })`) is different: keep it within **1024 characters**. Nothing shortens it. A longer one is deployed as written (measured: the limit is on the flow's record, and FlowForger's save writes the definition), but the Power Automate designer then refuses to save the flow ("The workflow description exceeded the length limit: maximum '1024'"), so nobody can edit it there, and a flow outside a solution cannot be saved with it at all. `flowforger validate` reports it as **DSL055** (warning), the IR / JSON validators as `FLOW_DESCRIPTION_LENGTH`. Put longer notes into comments above the actions.
+
 ```typescript
 // ✅ FINE — long explanatory comments and commented-out actions round-trip intact:
 // Disabled while the HR list is migrated — restore after the migration:
@@ -602,7 +607,29 @@ The workflow service rejects a flow on save when it exceeds these limits (measur
 | `@runtimeConfig` trigger `concurrency.runs` | 1–100 | DSL043 | `TRIGGER_CONCURRENCY` |
 | Nesting | level 8 (top level is 0) | — | `NESTING_DEPTH` |
 
-Also rejected on save: a `switch` on a literal instead of an expression (`SWITCH_EXPRESSION`), a variable written or read (`variables('x')`) without an `InitializeVariable` for it anywhere in the flow (`VARIABLE_UNINITIALIZED`, `VARIABLE_UNDEFINED`), a variable initialized twice (names are case-insensitive, `VAR_INIT_DUPLICATE`), and a `runAfter` entry with no statuses. An `Until` needs a `limit` property, but the cloud saves any `count`/`timeout` in it and an empty body, so `@limit` values outside `count` 1–5000 are only warnings (DSL043, `UNTIL_COUNT`, `UNTIL_TIMEOUT`, `UNTIL_EMPTY`). Also only warnings, because the cloud saves them: `parameters('x')` for an undefined parameter (DSL015, `EXPR_UNKNOWN_PARAMETER`), `item()` outside a loop (DSL012), and a definition with several triggers (`TRIGGER_COUNT`).
+Also rejected on save: a `switch` on a literal instead of an expression (`SWITCH_EXPRESSION`), a variable written or read (`variables('x')`) without an `InitializeVariable` for it anywhere in the flow (`VARIABLE_UNINITIALIZED`, `VARIABLE_UNDEFINED`), a variable initialized twice (names are case-insensitive, `VAR_INIT_DUPLICATE`), a variable update whose value reads the variable itself (**DSL054**, `VARIABLE_SELF_REFERENCE`, see below), and a `runAfter` entry with no statuses. An `Until` needs a `limit` property, but the cloud saves any `count`/`timeout` in it and an empty body, so `@limit` values outside `count` 1–5000 are only warnings (DSL043, `UNTIL_COUNT`, `UNTIL_TIMEOUT`, `UNTIL_EMPTY`). Also only warnings, because the cloud saves them: `parameters('x')` for an undefined parameter (DSL015, `EXPR_UNKNOWN_PARAMETER`), `item()` outside a loop (DSL012), and a definition with several triggers (`TRIGGER_COUNT`).
+
+**A variable update can't read the variable it changes.** Set, Append to array, Append to string, Increment and Decrement variable are all refused when their value reads the same variable, however deep in the value (inside an object, an array, an index or `@{...}` text) and whatever the letter case of the name: "Self reference is not supported when updating the value of variable 'acc'." Measured in `conformance/save-rules/structure.mjs` (the `self-*` cases). Initialize variable is not checked. Compute the new value in a compose, then assign its output:
+
+```typescript
+let acc: any[] = [];
+
+// ❌ Refused on save: the value of Set_acc reads acc
+/** @action Set_acc */
+acc = ctx.union(acc, ctx.outputs('Items'));
+acc = ctx.eval(`@union(variables('acc'), outputs('Items'))`);   // the same thing
+acc.push(ctx.length(acc));                                       // Append is checked too
+
+// ✅ Merge in a compose, then assign its output
+await ctx.compose('Merged_acc', ctx.union(acc, ctx.outputs('Items')));
+/** @action Set_acc */
+acc = ctx.outputs('Merged_acc');
+
+// ✅ One item: Append to array variable never needs to read the array
+acc.push(ctx.outputs('Item'));
+```
+
+Inside a `for...of` the two steps need a sequential loop (`@runtimeConfig {"concurrency":{"repetitions":1}}`, Rule 12), otherwise parallel iterations overwrite each other's merge. Not affected: `x++`, `x--`, `x += n`, `x -= n` and `x = x + n` / `x = x - n` on a number, which compile to Increment/Decrement by `n` (only `n` must not read `x`), and `s += text` on a string. `s = s + 'x'` on a string is a Set that reads `s`: write `s += 'x'`. `flowforger validate` reports the rule as **DSL054** (error); the IR / JSON validators as `VARIABLE_SELF_REFERENCE`.
 
 Two pairings the maker portal expects, though the cloud saves either way: a `ctx.response(..., 'PowerApp')` response belongs with `@ManualTrigger`, and a `'VirtualAgent'` response with `@HttpTrigger({ triggerKind: 'VirtualAgent' })` — **DSL044** / `RESPONSE_KIND` (warnings). The JSON validators additionally check what the DSL diagnostics already guarantee for `.ff.ts` files: unique action names across scopes (case-insensitive), `outputs()`/`body()`/`items()` references that resolve, `runAfter` targets that are siblings with valid statuses and no cycles, `Until` loops with a limit, `runError` only with `Failed`, and OpenApiConnection `connectionName`s that exist in `connectionReferences`.
 
@@ -683,6 +710,37 @@ await ctx.select('Html_rows', ctx.variables('rows'), ctx.concat(
 
 `flowforger validate` reports these as `SELECT_MAP_TEXT` and `PAGINATION_THRESHOLD` (warnings). They are IR-level checks, so for a `.ff.ts` they appear after a clean DSL pass. Fix them before you push.
 
+### 15. Pass only the parameters the cloud operation defines
+
+The local connectors are lenient and the DSL's params object is untyped, so nothing in TypeScript stops an extra parameter. Power Automate does: it checks every connector action against the operation's definition when the flow is saved, and one unknown key refuses the whole flow.
+
+```
+Flow save failed with code 'WorkflowOperationParametersExtraParameter' and message
+'The API operation does not contain a definition for parameter '$select'.'
+```
+
+```typescript
+// ❌ SharePoint GetItems has no $select (nor $expand, $skip): the save is refused
+await ctx.connectors.sharepoint.GetItems('Get_tasks', {
+  dataset: ctx.parameters('Site URL (cr_SiteUrl)'),
+  table: ctx.parameters('Tasks List (cr_TasksListId)'),
+  '$filter': "Status eq 'Open'",
+  '$select': 'Title,Status',
+}, 'shared_sharepointonline');
+
+// ✅ the operation's own parameters; a list view limits the columns
+await ctx.connectors.sharepoint.GetItems('Get_tasks', {
+  dataset: ctx.parameters('Site URL (cr_SiteUrl)'),
+  table: ctx.parameters('Tasks List (cr_TasksListId)'),
+  '$filter': "Status eq 'Open'",
+  view: ctx.parameters('Open Tasks View (cr_OpenTasksViewId)'),
+}, 'shared_sharepointonline');
+```
+
+Do not carry a parameter from one connector to another because it looks like OData: `$select` is real on Dataverse `ListRecords`/`GetItem` and on Office 365 Users `UserProfile_V2`/`Manager_V2`, and does not exist on SharePoint `GetItems`/`GetFileItems`; Dataverse `ListRecords` in turn has no `$skip`, `$apply` or `$count`. Use only parameters shown for that operation in [connectors.md](connectors.md) or in [Microsoft's connector reference](https://learn.microsoft.com/en-us/connectors/connector-reference/). Do not nest them under a `parameters: { ... }` object unless the operation's keys are written `parameters/...` (as for `HttpRequest`): the nested object compiles to `parameters/<name>` keys.
+
+`flowforger validate` reports an undefined parameter as **DSL052** (error); the IR / JSON validators report `CONNECTOR_PARAM_UNDEFINED`. The check runs only for operations measured against the cloud: SharePoint `GetItems` and `GetFileItems` (anything outside their eight parameters), Dataverse `ListRecords` (`$skip`, `$apply`, `$count` and the un-prefixed spellings `select`, `filter`, `orderby`, `expand`, `top`, `skip`, `skiptoken`, `apply`, `count`), and Outlook `SendEmailV2` / `SharedMailboxSendEmailV2` (`emailMessage/IsHtml` or `isHtml`: the body is always HTML). See [connectors.md](connectors.md#getitems) for the lists and what to use instead. **Every other operation is not checked**, so a clean `validate` does not prove its parameters exist: check them against the reference. Parameter names match without regard to case in the cloud, so `$Top` is not an error.
+
 ## Control Flow Summary
 
 | Pattern | JSDoc Annotation | JS Syntax |
@@ -715,6 +773,6 @@ See [Connectors Reference](connectors.md) for all operations and parameters. Eve
 - [DSL Syntax Reference](dsl-syntax.md) - Triggers, actions, variables, control flow, expressions
 - [Connectors Reference](connectors.md) - All connector operations and parameters
 - [Examples](examples.md) - Common flow patterns
-- [Formal Grammar & Conformance](https://github.com/tomdam/flowforger/blob/main/docs/grammar/README.md) - EBNF for the recognized subset and JSDoc tags, the 21 conformance rules (spec-style restatement of this file), and a fully-annotated [canonical example](https://github.com/tomdam/flowforger/blob/main/docs/grammar/canonical-example.ff.ts)
+- [Formal Grammar & Conformance](https://github.com/tomdam/flowforger/blob/main/docs/grammar/README.md) - EBNF for the recognized subset and JSDoc tags, the 22 conformance rules (spec-style restatement of this file), and a fully-annotated [canonical example](https://github.com/tomdam/flowforger/blob/main/docs/grammar/canonical-example.ff.ts)
 - Online documentation at **https://docs.flowforger.net** — fetch a page when this skill is not enough: [DSL reference](https://docs.flowforger.net/dsl/overview) (`/dsl/triggers`, `/dsl/actions`, `/dsl/variables`, `/dsl/control-flow`, `/dsl/expressions`, `/dsl/connectors`, `/dsl/diagnostics`, `/dsl/cloud-semantics`), [connectors](https://docs.flowforger.net/connectors/sharepoint) (`/connectors/dataverse`, `/connectors/microsoft-365`, `/connectors/http`, `/connectors/outputs-and-failures`), [local testing](https://docs.flowforger.net/guides/local-testing), [for AI agents](https://docs.flowforger.net/for-ai-agents); the whole site as one file is https://docs.flowforger.net/llms-full.txt
 

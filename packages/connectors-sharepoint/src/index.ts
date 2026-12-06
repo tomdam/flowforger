@@ -12,6 +12,9 @@ import {
   buildODataQuery,
   parseStringList,
   toCloudFileContent,
+  findUndefinedCloudParameters,
+  undefinedCloudParameterMessage,
+  connectorResponse,
   type FileContentEnvelope,
   type FileContentResult,
 } from '@flowforger/connectors-shared';
@@ -192,8 +195,54 @@ const ITEM_DROP_KEYS = new Set([
   'Id', 'ID', 'FileSystemObjectType', 'ServerRedirectedEmbedUri', 'ServerRedirectedEmbedUrl', 'ContentTypeId',
   'OData__ColorTag', 'ComplianceAssetId', 'GUID', 'Attachments', 'OData__UIVersionString',
   'FileRef', 'FileLeafRef', 'FileDirRef', 'FSObjType', 'owshiddenversion', 'ContentType',
-  'UniqueId', 'CheckoutUserId',
+  'UniqueId', 'CheckoutUserId', 'OData__ModerationStatus', 'OData__ModerationComments',
 ]);
+
+/** A moderated list's OData__ModerationStatus, as the cloud names it in {ModerationStatus}. */
+const MODERATION_STATUS: Record<number, string> = { 0: 'Approved', 1: 'Denied', 2: 'Pending', 3: 'Draft', 4: 'Scheduled' };
+
+/** "Set content approval status" actions (matched without regard to case): the state each leads to and how it is applied. */
+const APPROVAL_ACTIONS: Record<string, { name: string; result: string; status: number; fileMethod: string }> = {
+  approve: { name: 'Approve', result: 'Approved', status: 0, fileMethod: 'approve' },
+  reject: { name: 'Reject', result: 'Denied', status: 1, fileMethod: 'deny' },
+  submit: { name: 'Submit', result: 'Pending', status: 2, fileMethod: 'publish' },
+};
+
+/** The JSON text the cloud puts in the `message` of a failed "Set content approval status". */
+function approvalResult(r: { Etag: string | null; Message: string; ApprovalErrorCode: string; ApprovalLink: string | null }): string {
+  return JSON.stringify({
+    Etag: r.Etag,
+    Message: r.Message,
+    Succeeded: false,
+    ApprovalErrorCode: r.ApprovalErrorCode,
+    ApprovalLink: r.ApprovalLink,
+    PublishStartDate: null,
+    ScheduledVersion: null,
+    ContentApprovalStatus: 'None',
+    ModerationStatus: 'None',
+  });
+}
+
+/** A failure whose body the cloud returns as given, not as { status, message } (see errorOutputs). */
+function cloudFailure(status: number, body: unknown, message: string): HttpError {
+  const err = new HttpError(message, status, body);
+  (err as HttpError & { cloudBody?: boolean }).cloudBody = true;
+  return err;
+}
+
+/**
+ * A connector error the cloud's gateway reports as 502 BadGateway with the real error inside
+ * (`error.innerError`). `source` is the gateway's host in the cloud, which has no local
+ * counterpart.
+ */
+function gatewayFailure(message: string): HttpError {
+  const clientRequestId = crypto.randomUUID();
+  return cloudFailure(
+    502,
+    { error: { code: 502, source: 'localhost', clientRequestId, message: 'BadGateway', innerError: { status: 500, message } } },
+    message,
+  );
+}
 
 const SP_TYPE = '#Microsoft.Azure.Connectors.SharePoint';
 
@@ -412,6 +461,14 @@ export class SharePointConnector implements BaseConnector {
     const operation = OPERATION_ALIASES[rawOperation] ?? rawOperation;
     ctx.log?.({ type: 'sp.invoke', operation, rawOperation, rawInputs: inputs });
 
+    // A parameter the cloud operation does not define makes Power Automate refuse the flow on
+    // save, so it must not work here either (operations without a known parameter list are
+    // not checked). The connector still builds its own $select/$expand for lookup expansion.
+    const checked = findUndefinedCloudParameters('sharepoint', rawOperation, Object.keys((inputs ?? {}) as Record<string, unknown>));
+    if (checked && checked.undefined.length > 0) {
+      throw new Error(checked.undefined.map((p) => undefinedCloudParameterMessage(checked.operation, p)).join(' '));
+    }
+
     const normalizedInputs = this.normalizeInputs(operation, inputs as Record<string, unknown>);
     ctx.log?.({ type: 'sp.normalized', normalizedInputs });
 
@@ -495,7 +552,10 @@ export class SharePointConnector implements BaseConnector {
       case 'SetContentApprovalStatus':
         return this.setContentApprovalStatus(normalizedInputs, ctx);
       case 'GetContentApprovalStatus':
-        return this.getContentApprovalStatus(normalizedInputs, ctx);
+        throw new Error(
+          "SharePointConnector: 'GetContentApprovalStatus' is not an operation of the cloud connector. " +
+            "Read the item with GetItem or GetFileItem: a list with content approval on returns {ModerationStatus} and {ModerationComment}.",
+        );
       case 'GetLists':
       case 'GetAllListsAndLibraries':
       case 'GetAllTables':
@@ -514,7 +574,8 @@ export class SharePointConnector implements BaseConnector {
 
   /**
    * A GetItems/GetFileItems continuation page (the engine follows these for a pagination
-   * policy). The link repeats the first query's $select/$expand; shaping uses the same refs.
+   * policy). The link repeats the first query's $select/$expand (the connector's own, for
+   * lookup expansion); shaping uses the same refs.
    */
   async nextPage(operation: string, inputs: Record<string, unknown>, nextLink: string, ctx: RunContext): Promise<unknown> {
     const op = OPERATION_ALIASES[operation] ?? operation;
@@ -542,8 +603,10 @@ export class SharePointConnector implements BaseConnector {
    * "\r\nclientRequestId: ...\r\nserviceRequestId: ..." to the message, which has no local equivalent.
    */
   errorOutputs(operation: string, err: unknown): { statusCode: number; body: unknown } | undefined {
-    const e = err as { status?: number; message?: string; response?: unknown };
+    const e = err as { status?: number; message?: string; response?: unknown; cloudBody?: boolean };
     if (typeof e.status !== 'number') return undefined;
+    // CreateSharingLink (the v2.0 API's own error) and a refused approval (the gateway's 502)
+    if (e.cloudBody) return { statusCode: e.status, body: e.response };
     // Add attachment fails like a passed-through REST call: { status, message, source, errors }.
     const op = OPERATION_ALIASES[operation] ?? operation;
     if (op === 'HttpRequest' || op === 'SendHttpRequest' || op === 'AddAttachment') return httpRequestErrorOutputs(e);
@@ -577,7 +640,7 @@ export class SharePointConnector implements BaseConnector {
     const listItemOps = ['GetItem', 'GetItemById', 'UpdateItem', 'PatchItem', 'DeleteItem',
       'GetFileProperties', 'UpdateFileProperties', 'PatchFileItem',
       'AddAttachment', 'GetAttachments', 'GetAttachmentContent', 'DeleteAttachment',
-      'GetItemChanges', 'SetContentApprovalStatus', 'GetContentApprovalStatus',
+      'GetItemChanges', 'SetContentApprovalStatus', 'CreateSharingLink', 'GrantAccess',
       // StopSharing (cloud: UnshareItem) addresses the item via GetFileById,
       // but like the other item-addressed ops above, the cloud parameter is
       // 'id' and must land in itemId, not fileId.
@@ -592,6 +655,7 @@ export class SharePointConnector implements BaseConnector {
     }
     if (inputs['parameter/comment'] != null) normalized.comment = inputs['parameter/comment'];
     if (inputs['parameter/checkinType'] != null) normalized.checkInType = inputs['parameter/checkinType'];
+    else if (inputs.checkinType != null && inputs.checkInType == null) normalized.checkInType = inputs.checkinType;
     if (operation === 'AddAttachment' && inputs.displayName && !inputs.fileName) normalized.fileName = inputs.displayName;
     if (inputs['parameters/folderPath']) normalized.folderPath = inputs['parameters/folderPath'];
     if (inputs['parameters/name']) normalized.fileName = inputs['parameters/name'];
@@ -605,17 +669,6 @@ export class SharePointConnector implements BaseConnector {
     if (inputs['$select'] && !inputs.select) normalized.select = inputs['$select'];
     if (inputs['$expand'] && !inputs.expand) normalized.expand = inputs['$expand'];
     if (inputs['$skip'] && !inputs.skip) normalized.skip = inputs['$skip'];
-
-    // For GetFilesPropertiesOnly
-    if (operation === 'GetFilesPropertiesOnly') {
-      if (inputs['parameters/dataset']) normalized.libraryId = inputs['parameters/dataset'];
-      if (inputs['parameters/$filter']) normalized.filter = inputs['parameters/$filter'];
-      if (inputs['parameters/$orderby']) normalized.orderby = inputs['parameters/$orderby'];
-      if (inputs['parameters/$top']) normalized.top = inputs['parameters/$top'];
-      if (inputs['parameters/$skip']) normalized.skip = inputs['parameters/$skip'];
-      if (inputs['parameters/folderPath']) normalized.folderPath = inputs['parameters/folderPath'];
-      if (inputs['parameters/includeNestedItems'] != null) normalized.includeNestedItems = inputs['parameters/includeNestedItems'];
-    }
 
     // For create/update operations, transform item/* to fields object.
     // UpdateFileProperties is here because the cloud's PatchFileItem carries its
@@ -642,11 +695,13 @@ export class SharePointConnector implements BaseConnector {
     }
 
     // For CopyFile / MoveFile / CopyFolder / MoveFolder
+    // The cloud's keys are parameters/<name>; the emitter also writes the flat spellings that way.
     if (['CopyFile', 'MoveFile', 'CopyFolder', 'MoveFolder'].includes(operation)) {
-      if (inputs['parameters/sourceFileId']) normalized.fileId = inputs['parameters/sourceFileId'];
-      if (inputs['parameters/sourceFolderId']) normalized.folderId = inputs['parameters/sourceFolderId'];
-      if (inputs['parameters/destinationDataset']) normalized.destSiteUrl = inputs['parameters/destinationDataset'];
-      if (inputs['parameters/destinationFolderPath']) normalized.destFolderPath = inputs['parameters/destinationFolderPath'];
+      const transfer = (name: string) => inputs[`parameters/${name}`] ?? inputs[name];
+      if (transfer('sourceFileId')) normalized.fileId = transfer('sourceFileId');
+      if (transfer('sourceFolderId')) normalized.folderId = transfer('sourceFolderId');
+      if (transfer('destinationDataset')) normalized.destSiteUrl = transfer('destinationDataset');
+      if (transfer('destinationFolderPath')) normalized.destFolderPath = transfer('destinationFolderPath');
       if (inputs['parameters/nameConflictBehavior'] != null) normalized.nameConflictBehavior = inputs['parameters/nameConflictBehavior'];
     }
 
@@ -1331,6 +1386,13 @@ export class SharePointConnector implements BaseConnector {
       out['{FilenameWithExtension}'] = isListItem ? title : leaf;
       out['{Path}'] = typeof item.FileDirRef === 'string' ? `${rel(item.FileDirRef)}/` : null;
       out['{FullPath}'] = fullPath;
+      // A list with content approval on: the item's approval status and the approver's comment
+      if (typeof item.OData__ModerationStatus === 'number') {
+        out['{ModerationStatus}'] = MODERATION_STATUS[item.OData__ModerationStatus] ?? String(item.OData__ModerationStatus);
+        if (typeof item.OData__ModerationComments === 'string' && item.OData__ModerationComments !== '') {
+          out['{ModerationComment}'] = item.OData__ModerationComments;
+        }
+      }
       if (ct && ctId) {
         out['{ContentType}'] = { '@odata.type': `${SP_TYPE}.SPListExpandedContentType`, Id: ctId, Name: ct.Name ?? null };
         out['{ContentType}#Id'] = ctId;
@@ -2101,9 +2163,10 @@ export class SharePointConnector implements BaseConnector {
     // original items GET (folder as $filter) is kept so no existing input is lost.
     const folderScoped = !!folderPath && !filter && !inputs.orderby && !inputs.top && !inputs.skip;
     if (folderScoped) {
-      // Cloud "Include Nested Items" defaults to true: the whole subtree. A bare
-      // <View> (no Scope) returns the folder's direct children, files and subfolders.
-      const nested = inputs.includeNestedItems !== false && inputs.includeNestedItems !== 'false';
+      // Cloud "Include Nested Items" (viewScopeOption) defaults to true: 'RecursiveAll', the whole
+      // subtree. 'Default' is a bare <View> (no Scope): the folder's direct children, files
+      // and subfolders.
+      const nested = String(inputs.viewScopeOption ?? 'RecursiveAll') !== 'Default';
       const query = {
         ViewXml: `<View${nested ? " Scope='RecursiveAll'" : ''}><RowLimit>5000</RowLimit></View>`,
         FolderServerRelativeUrl: this.toServerRelativeFolderPath(siteUrl, folderPath),
@@ -2337,139 +2400,196 @@ export class SharePointConnector implements BaseConnector {
   }
 
   // ============= Sharing Operations =============
+  // conformance/flows/sp-sharing.ff.ts. The cloud operations address the item by its list or
+  // library (`table`) and its item ID (`id`), like check out / check in.
 
+  /** The site, list and item ID a sharing or approval operation addresses. */
+  private itemAddress(operation: string, inputs: Record<string, unknown>): { siteUrl: string; listId: string; itemId: string } {
+    const listId = inputs.listId == null ? '' : this.normalizeValue(inputs.listId).replace(/[{}]/g, '');
+    const itemId = inputs.itemId == null ? '' : this.normalizeValue(inputs.itemId);
+    if (!inputs.siteUrl || !listId || !itemId) {
+      throw new Error(`${operation} requires dataset, table and id (the item's ID in that list or library)`);
+    }
+    return { siteUrl: this.normalizeSiteUrl(inputs.siteUrl), listId, itemId };
+  }
+
+  /** A request whose status code and body are both needed (the v2.0 API answers 200 or 201, and its errors pass through). */
+  private async spStatus(method: string, url: string, log?: LogFunction, body?: unknown): Promise<{ status: number; data: unknown }> {
+    log?.({ type: 'sp.request', method, url });
+    const res = await fetch(url, {
+      method,
+      headers: {
+        Authorization: `Bearer ${this.token}`,
+        Accept: 'application/json',
+        ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await res.text();
+    let data: unknown;
+    try {
+      data = text ? JSON.parse(text) : undefined;
+    } catch {
+      data = text;
+    }
+    log?.({ type: 'sp.response', status: res.status });
+    return { status: res.status, data };
+  }
+
+  /** The item's absolute URL, or the cloud's failure for an item that does not exist (a 400, not a 404). */
+  private async sharedItemUrl(siteUrl: string, listId: string, itemId: string, ctx: RunContext): Promise<string> {
+    try {
+      const item = await this.spGet<{ EncodedAbsUrl?: string }>(
+        `${siteUrl}/_api/web/lists(guid'${listId}')/items(${encodeURIComponent(itemId)})?$select=EncodedAbsUrl`,
+        ctx.log,
+      );
+      if (item?.EncodedAbsUrl) return item.EncodedAbsUrl;
+    } catch (err) {
+      if ((err as { status?: number }).status !== 404) throw err;
+    }
+    throw new HttpError(
+      'The specified item was not found. Check that it has not been deleted, and that you provided the correct site and list/library',
+      400,
+    );
+  }
+
+  /**
+   * "Create sharing link for a file or folder": SharePoint's own v2.0 createLink, answered as it
+   * answers: 201 with the new permission, 200 with the existing one when the same kind of link
+   * was already there, and its error body as is (404 itemNotFound).
+   */
   private async createSharingLink(inputs: Record<string, unknown>, ctx: RunContext): Promise<unknown> {
-    const siteUrl = this.normalizeSiteUrl(inputs.siteUrl);
-    const itemId = this.normalizeValue(inputs.itemId);
-    const linkType = String(inputs.linkType || 'view');
-    const scope = String(inputs.scope || 'anonymous');
-
-    if (!siteUrl || !itemId || !linkType) {
-      throw new Error('createSharingLink requires siteUrl, itemId and linkType');
-    }
-
-    const linkTypeMap: Record<string, number> = { view: 1, edit: 2, embed: 3 };
-    const scopeMap: Record<string, number> = { anonymous: 1, organization: 2, users: 4 };
-
-    const requestBody: Record<string, unknown> = {
-      request: {
-        createLink: true,
-        settings: {
-          linkKind: linkTypeMap[linkType] || 1,
-          shareId: scopeMap[scope] || 1,
-        },
+    const { siteUrl, listId, itemId } = this.itemAddress('CreateSharingLink', inputs);
+    const expiration = inputs['permission/expirationDateTime'] ?? inputs.expirationDateTime;
+    const { status, data } = await this.spStatus(
+      'POST',
+      `${siteUrl}/_api/v2.0/sites/root/lists/${listId}/items/${encodeURIComponent(itemId)}/driveItem/createLink`,
+      ctx.log,
+      {
+        type: inputs['permission/type'] ?? inputs.linkType,
+        scope: inputs['permission/scope'] ?? inputs.scope,
+        ...(expiration == null || expiration === '' ? {} : { expirationDateTime: expiration }),
       },
-    };
-
-    if (inputs.expirationDateTime) {
-      (requestBody.request as Record<string, unknown>).settings = {
-        ...(requestBody.request as Record<string, unknown>).settings as Record<string, unknown>,
-        expiration: String(inputs.expirationDateTime),
-      };
+    );
+    if (status >= 400) {
+      const error = (data as { error?: { code?: unknown; message?: unknown } } | undefined)?.error;
+      throw cloudFailure(status, error ? { error: { code: error.code, message: error.message } } : data, String(error?.message ?? `createLink failed: ${status}`));
     }
-
-    const url = `${siteUrl}/_api/web/GetFileById('${itemId}')/ListItemAllFields/ShareLink`;
-    return this.spPost(url, ctx.log, { body: requestBody });
+    return connectorResponse(data, status);
   }
 
-  private async grantAccess(inputs: Record<string, unknown>, ctx: RunContext): Promise<unknown> {
-    const siteUrl = this.normalizeSiteUrl(inputs.siteUrl);
-    const itemId = this.normalizeValue(inputs.itemId);
-    const recipients = inputs.recipients;
-    const roleValue = String(inputs.roleValue || 'view');
+  /**
+   * "Grant access to an item or a folder": SP.Web.ShareObject with the role the cloud passes
+   * through (`role:1073741826` read, `role:1073741827` edit). Recipients are emails, login
+   * names or claims, separated by ";". Answers 200 without a body.
+   */
+  private async grantAccess(inputs: Record<string, unknown>, ctx: RunContext): Promise<undefined> {
+    const { siteUrl, listId, itemId } = this.itemAddress('GrantAccess', inputs);
+    const recipients = inputs['parameter/recipients'] ?? inputs.recipients;
+    const roleValue = inputs['parameter/roleValue'] ?? inputs.roleValue;
+    const sendEmail = inputs['parameter/sendEmail'] ?? inputs.sendEmail;
+    const emailBody = inputs['parameter/emailBody'] ?? inputs.emailBody;
+    if (recipients == null || recipients === '' || roleValue == null) throw new Error('GrantAccess requires parameter/recipients and parameter/roleValue');
 
-    if (!siteUrl || !itemId || !recipients || !roleValue) {
-      throw new Error('grantAccess requires siteUrl, itemId, recipients and roleValue');
-    }
-
-    const recipientList = parseStringList(recipients as string | string[]);
-    const roleMap: Record<string, number> = { view: 1, edit: 2, owner: 3 };
-
-    const requestBody: Record<string, unknown> = {
-      request: {
-        peoplePickerInput: recipientList,
-        roleValue: roleMap[roleValue] || 1,
-        sendEmail: inputs.sendEmail !== false,
-        requireSignIn: inputs.requireSignIn !== false,
+    const url = await this.sharedItemUrl(siteUrl, listId, itemId, ctx);
+    const people = parseStringList(recipients as string | string[]).map((Key) => ({ Key }));
+    const result = await this.spPost<{ StatusCode?: number; ErrorMessage?: string | null }>(`${siteUrl}/_api/SP.Web.ShareObject`, ctx.log, {
+      body: {
+        url,
+        peoplePickerInput: JSON.stringify(people),
+        roleValue: String(roleValue),
+        groupId: 0,
+        propagateAcl: false,
+        sendEmail: sendEmail !== false && sendEmail !== 'false',
+        includeAnonymousLinkInEmail: false,
+        emailSubject: '',
+        emailBody: emailBody == null ? '' : String(emailBody),
+        useSimplifiedRoles: true,
       },
-    };
-
-    if (inputs.emailSubject) {
-      (requestBody.request as Record<string, unknown>).emailSubject = String(inputs.emailSubject);
-    }
-    if (inputs.emailBody) {
-      (requestBody.request as Record<string, unknown>).emailBody = String(inputs.emailBody);
-    }
-
-    const url = `${siteUrl}/_api/web/GetFileById('${itemId}')/ListItemAllFields/ShareLink`;
-    return this.spPost(url, ctx.log, { body: requestBody });
+    });
+    if (result?.ErrorMessage) throw new HttpError(result.ErrorMessage, 400);
+    return undefined;
   }
 
-  private async stopSharing(inputs: Record<string, unknown>, ctx: RunContext): Promise<{ ok: boolean; status: number }> {
-    const siteUrl = this.normalizeSiteUrl(inputs.siteUrl);
-    const itemId = this.normalizeValue(inputs.itemId);
-
-    if (!siteUrl || !itemId) throw new Error('stopSharing requires siteUrl and itemId');
-
-    await this.spPost(`${siteUrl}/_api/web/GetFileById('${itemId}')/ListItemAllFields/UnshareLink`, ctx.log);
-    return { ok: true, status: 200 };
+  /**
+   * "Stop sharing an item or a file": SP.Web.UnshareObject, which deletes the item's sharing
+   * links and removes everyone with direct access except the owners. Answers 200 without a
+   * body, also when nothing was shared.
+   */
+  private async stopSharing(inputs: Record<string, unknown>, ctx: RunContext): Promise<undefined> {
+    const { siteUrl, listId, itemId } = this.itemAddress('UnshareItem', inputs);
+    const url = await this.sharedItemUrl(siteUrl, listId, itemId, ctx);
+    const result = await this.spPost<{ ErrorMessage?: string | null }>(`${siteUrl}/_api/SP.Web.UnshareObject`, ctx.log, { body: { url } });
+    if (result?.ErrorMessage) throw new HttpError(result.ErrorMessage, 400);
+    return undefined;
   }
 
   // ============= Content Approval =============
+  // conformance/flows/sp-approval.ff.ts
 
-  private async setContentApprovalStatus(inputs: Record<string, unknown>, ctx: RunContext): Promise<{ ok: boolean; status: number; approvalStatus: number }> {
-    const siteUrl = this.normalizeSiteUrl(inputs.siteUrl);
-    const listId = this.normalizeValue(inputs.listId);
-    const itemId = this.normalizeValue(inputs.itemId);
-    const approvalStatus = String(inputs.approvalStatus);
-    const comments = inputs.comments ? String(inputs.comments) : '';
+  /**
+   * "Set content approval status" (SetApprovalStatus) on an item of a list or library with
+   * content approval on. What the cloud does, as measured:
+   *  - An action that would not change the state (Approve on Approved, Reject on Denied, Submit
+   *    on Pending) succeeds and changes nothing, the comment included.
+   *  - Pending → Approve / Reject. Denied → Submit (an item goes back to Pending; a file is
+   *    published, which SharePoint refuses in a library without minor versions).
+   *  - Any other pair is refused: 502 with "The current state of the item is X and the
+   *    following action Y cannot be implemented".
+   *  - A file needs its current ETag (`entityTag`, from "Get file metadata") for an action that
+   *    changes its state: without it, or with another one, 409 etagMismatch.
+   * Answers { ETag (files), ApprovalLink, ContentApprovalStatus: "None" }. A flow reads the
+   * status back as {ModerationStatus} / {ModerationComment} of the item.
+   */
+  private async setContentApprovalStatus(inputs: Record<string, unknown>, ctx: RunContext): Promise<unknown> {
+    const { siteUrl, listId, itemId } = this.itemAddress('SetApprovalStatus', inputs);
+    const action = APPROVAL_ACTIONS[String(inputs.approvalAction ?? '').toLowerCase()];
+    if (!action) throw gatewayFailure('DataConnector:SetApprovalStatus - Approval action is not set to a valid value\r\nParameter name: action');
+    const comment = inputs.comments == null ? '' : String(inputs.comments);
+    const itemUrl = `${siteUrl}/_api/web/lists(guid'${listId}')/items(${encodeURIComponent(itemId)})`;
 
-    if (!siteUrl || !listId || !itemId || approvalStatus == null) {
-      throw new Error('setContentApprovalStatus requires siteUrl, listId, itemId and approvalStatus');
+    let item: { OData__ModerationStatus?: number; FileRef?: string; EncodedAbsUrl?: string; FSObjType?: number | string; File?: { ETag?: string } | null };
+    try {
+      item = await this.spGet(`${itemUrl}?$select=OData__ModerationStatus,FileRef,EncodedAbsUrl,FSObjType,File/ETag&$expand=File`, ctx.log);
+    } catch (err) {
+      if ((err as { status?: number }).status !== 404) throw err;
+      throw new HttpError(approvalResult({ Etag: null, Message: 'The specified item was not found. Check that it has not been deleted, and that you provided the correct site and list/library', ApprovalErrorCode: 'itemNotfound', ApprovalLink: null }), 404);
+    }
+    const etag = typeof item.File?.ETag === 'string' ? item.File.ETag : undefined;
+    const isFile = etag !== undefined && String(item.FSObjType) === '0';
+    const link = isFile
+      ? `${item.EncodedAbsUrl}?etag=${encodeURIComponent(etag).replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase())}`
+      : `${new URL(siteUrl).origin}${item.FileRef}`;
+    const success = { ...(isFile ? { ETag: etag } : {}), ApprovalLink: link, ContentApprovalStatus: 'None' };
+
+    const state = MODERATION_STATUS[item.OData__ModerationStatus ?? -1] ?? 'None';
+    if (state === action.result) return success;
+    const allowed = action.name === 'Submit' ? state === 'Denied' || state === 'Draft' : state === 'Pending';
+    if (!allowed) throw gatewayFailure(`The current state of the item is ${state} and the following action ${action.name} cannot be implemented"`);
+    if (isFile && String(inputs.entityTag ?? '') !== etag) {
+      throw new HttpError(approvalResult({ Etag: etag, Message: 'The ETag of this item does not match the one used for setting content approval status. The contents of the item may have changed before the action was completed.', ApprovalErrorCode: 'etagMismatch', ApprovalLink: link }), 409);
     }
 
-    const statusMap: Record<string, number> = { Approved: 0, Rejected: 1, Pending: 2, Draft: 3 };
-    const statusValue = statusMap[approvalStatus] !== undefined
-      ? statusMap[approvalStatus]
-      : parseInt(approvalStatus, 10);
-
-    if (isNaN(statusValue) || statusValue < 0 || statusValue > 3) {
-      throw new Error(`Invalid approvalStatus: ${approvalStatus}`);
+    try {
+      if (isFile) {
+        const file = `${siteUrl}/_api/web/GetFileByServerRelativePath(decodedurl=@f)`;
+        const args = `@f='${encodeURIComponent(String(item.FileRef).replace(/'/g, "''"))}'&@c='${encodeURIComponent(comment.replace(/'/g, "''"))}'`;
+        await this.spPost(`${file}/${action.fileMethod}(comment=@c)?${args}`, ctx.log);
+      } else {
+        await this.spPost(itemUrl, ctx.log, {
+          body: { OData__ModerationStatus: action.status, OData__ModerationComments: comment },
+          headers: { 'X-HTTP-Method': 'MERGE', 'IF-MATCH': '*' },
+        });
+      }
+    } catch (err) {
+      // SharePoint's own refusal (publishing a file in a library without minor versions) reaches
+      // the flow the way the cloud's gateway reports it.
+      const e = err as { status?: number; response?: { 'odata.error'?: { message?: { value?: string } } } };
+      const message = e.response?.['odata.error']?.message?.value;
+      if (e.status === 500 && message) throw gatewayFailure(message);
+      throw err;
     }
-
-    const requestBody: Record<string, unknown> = {
-      _ModerationStatus: statusValue,
-    };
-
-    if (comments) requestBody._ModerationComments = comments;
-
-    const url = `${siteUrl}/_api/web/lists(guid'${listId}')/items(${itemId})`;
-    await this.spPost(url, ctx.log, {
-      body: requestBody,
-      headers: { 'X-HTTP-Method': 'MERGE', 'IF-MATCH': '*' },
-    });
-
-    return { ok: true, status: 204, approvalStatus: statusValue };
-  }
-
-  private async getContentApprovalStatus(inputs: Record<string, unknown>, ctx: RunContext): Promise<unknown> {
-    const siteUrl = this.normalizeSiteUrl(inputs.siteUrl);
-    const listId = this.normalizeValue(inputs.listId);
-    const itemId = this.normalizeValue(inputs.itemId);
-
-    if (!siteUrl || !listId || !itemId) {
-      throw new Error('getContentApprovalStatus requires siteUrl, listId and itemId');
-    }
-
-    const url = `${siteUrl}/_api/web/lists(guid'${listId}')/items(${itemId})?$select=Id,Title,_ModerationStatus,_ModerationComments,Modified,Editor/Title&$expand=Editor`;
-    const body = await this.spGet<Record<string, unknown>>(url, ctx.log);
-
-    const statusNames = ['Approved', 'Rejected', 'Pending', 'Draft'];
-    const statusText = body._ModerationStatus !== undefined
-      ? statusNames[body._ModerationStatus as number] || 'Unknown'
-      : 'No approval required';
-
-    return { ...body, approvalStatusText: statusText };
+    return success;
   }
 
   // ============= List Operations =============
@@ -2508,17 +2628,70 @@ export class SharePointConnector implements BaseConnector {
 
   // ============= User Operations =============
 
+  /**
+   * "Resolve person" (SearchForUser): the one user a search for an email, a name (or its
+   * beginning), a login name or a claims string finds, as a person column value. `entityId`
+   * is the person column, by internal name or id. conformance/flows/sp-resolve-person.ff.ts.
+   */
   private async resolvePerson(inputs: Record<string, unknown>, ctx: RunContext): Promise<unknown> {
+    const listId = inputs.listId == null ? '' : this.normalizeValue(inputs.listId).replace(/[{}]/g, '');
+    const column = inputs.entityId == null ? '' : String(inputs.entityId);
+    const searchValue = inputs.searchValue == null ? '' : String(inputs.searchValue);
+    if (!inputs.siteUrl || !listId || !column || !searchValue) throw new Error('SearchForUser requires dataset, table, entityId (the person column) and searchValue');
     const siteUrl = this.normalizeSiteUrl(inputs.siteUrl);
-    const email = inputs.email || inputs.loginName;
 
-    if (!siteUrl || !email) {
-      throw new Error('resolvePerson requires siteUrl and either email or loginName');
+    const fields = `${siteUrl}/_api/web/lists(guid'${listId}')/fields`;
+    const byId = /^\{?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}?$/i.test(column);
+    let field: { TypeAsString?: string; SelectionGroup?: number; SelectionMode?: number };
+    try {
+      field = await this.spGet(
+        (byId ? `${fields}(guid'${column.replace(/[{}]/g, '')}')` : `${fields}/getbyinternalnameortitle('${encodeURIComponent(column.replace(/'/g, "''"))}')`) +
+          '?$select=TypeAsString,SelectionGroup,SelectionMode',
+        ctx.log,
+      );
+    } catch (err) {
+      const status = (err as { status?: number }).status;
+      if (status !== 404 && status !== 400) throw err;
+      throw new HttpError('Field Not Found', 404);
     }
+    if (field.TypeAsString !== 'User' && field.TypeAsString !== 'UserMulti') throw new HttpError('Field reference is not supported.', 400);
 
-    return this.spPost(`${siteUrl}/_api/web/ensureuser`, ctx.log, {
-      body: { logonName: String(email) },
-    });
+    // A claims string ("i:0#.f|membership|anna@contoso.com") is searched by its last part.
+    const query = searchValue.includes('|') ? searchValue.slice(searchValue.lastIndexOf('|') + 1) : searchValue;
+    const found = await this.spPost<{ value?: string }>(
+      `${siteUrl}/_api/SP.UI.ApplicationPages.ClientPeoplePickerWebServiceInterface.clientPeoplePickerSearchUser`,
+      ctx.log,
+      {
+        body: {
+          queryParams: {
+            QueryString: query,
+            MaximumEntitySuggestions: 30,
+            AllowEmailAddresses: false,
+            AllowMultipleEntities: false,
+            PrincipalSource: 15,
+            // People only, or people and groups, as the column allows
+            PrincipalType: field.SelectionMode === 1 ? 15 : 1,
+            SharePointGroupID: field.SelectionGroup ?? 0,
+          },
+        },
+      },
+    );
+    let entities: Array<{ Key?: string; DisplayText?: string; EntityData?: { Email?: string } }> = [];
+    try {
+      entities = JSON.parse(found?.value ?? '[]');
+    } catch {
+      entities = [];
+    }
+    if (entities.length !== 1) throw new HttpError(`Did not resolve to exactly one entity value. Number of values found: ${entities.length}`, 404);
+    const [entity] = entities;
+    const email = entity.EntityData?.Email ?? null;
+    return {
+      '@odata.type': `${SP_TYPE}.SPListExpandedUser`,
+      Claims: entity.Key ?? null,
+      DisplayName: entity.DisplayText ?? null,
+      Email: email,
+      Picture: email ? `${siteUrl}/_layouts/15/UserPhoto.aspx?Size=L&AccountName=${email}` : null,
+    };
   }
 
   // ============= HTTP Request =============

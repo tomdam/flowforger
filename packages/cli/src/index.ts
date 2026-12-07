@@ -7,7 +7,7 @@ import { emitLogicAppsJson } from '@flowforger/emitter-logicapps';
 import { validateFlowIR, validateLogicApps } from '@flowforger/validator';
 import type { FlowIR, FlowForgerConfig, ChildFlowDefinition, ChildFlowParameter } from '@flowforger/ir';
 import { parseConfigFromJson, DEFAULT_CONFIG } from '@flowforger/ir';
-import { run as runEngine, flattenTrace, requestTriggerOutputs, WorkflowLoader, type FileArtifact } from '@flowforger/engine';
+import { run as runEngine, flattenTrace, requestTriggerOutputs, WorkflowLoader, jsonErrorReplacer, type FileArtifact } from '@flowforger/engine';
 import { DataverseClient } from '@flowforger/dataverse-sdk';
 import { buildConnectors } from '@flowforger/debug-node';
 import { parseLogicAppsToIR, generateNativeDslFromIR } from '@flowforger/dsl-native';
@@ -1180,7 +1180,8 @@ async function main() {
         console.error('\n===================\n');
       }
 
-      if (wantJson) console.log(JSON.stringify(result, null, 2));
+      // jsonErrorReplacer: a thrown Error's message is not enumerable, so it would be written as {}.
+      if (wantJson) console.log(JSON.stringify(result, jsonErrorReplacer, 2));
       else {
         printPrettyRunResult(ir.name, result);
         if (result.stopped && result.stoppedBefore) {

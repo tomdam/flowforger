@@ -2053,3 +2053,4 @@ export type { WorkflowLoaderConfig } from './workflow-loader.js';
 export { evalExpression, evaluateParams, navigatePath } from './expressions.js';
 export { childFlowCallResult, type FlowResponse } from './child-flow.js';
 export { httpInputsRecord, policyRecord, retryDelayMs } from './http-action.js';
+export { errorToJson, jsonErrorReplacer } from './error-json.js';

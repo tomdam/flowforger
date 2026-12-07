@@ -8,7 +8,7 @@
 
 import * as path from 'path';
 import type { Node, FlowIR } from '@flowforger/ir';
-import type { BaseConnector, RunContext } from '@flowforger/engine';
+import { errorToJson, type BaseConnector, type RunContext } from '@flowforger/engine';
 import type { DslSourceMap } from '@flowforger/dsl-native';
 import {
   DebugSession,
@@ -558,7 +558,8 @@ export class SessionManager {
         // omitted elsewhere so the view stays as terse as it was.
         ...(inputs !== undefined ? { inputs } : {}),
         outputs: (action as any).outputs,
-        error: (action as any).error,
+        // A thrown Error's message is not enumerable: as is, the view would show it as {} (FF-6).
+        error: errorToJson((action as any).error),
       };
     }
     return out;

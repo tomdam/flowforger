@@ -45,7 +45,7 @@
   },
   "dependencies": {
     "@flowforger/ir": "^0.1.0",
-    "ts-morph": "^24.0.0",
+    "ts-morph": "^28.0.0",
     "@flowforger/expressions": "^0.1.0"
   },
   "devDependencies": {

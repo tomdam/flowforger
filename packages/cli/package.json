@@ -1,6 +1,6 @@
 {
   "name": "flowforger",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "CLI for FlowForger — compile TypeScript DSL to Power Automate / Logic Apps workflows, validate, run locally, and deploy",
   "keywords": [
     "power-automate",
@@ -51,7 +51,7 @@
   "dependencies": {
     "@azure/msal-node": "^7.1.2",
     "@napi-rs/keyring": "^2.1.2",
-    "ts-morph": "^24.0.0",
+    "ts-morph": "^28.0.0",
     "typescript": "^5.0.0"
   },
   "devDependencies": {

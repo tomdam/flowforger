@@ -190,6 +190,34 @@ describe('inspection', () => {
     assert.match(r.result, /2/);
   });
 
+  it("shows a failed action's error message in the actions scope (FF-6)", async () => {
+    const failing = path.join(dir, 'failing.ff.ts');
+    fs.writeFileSync(failing, `
+@Flow({ name: 'Failing' })
+class Failing {
+  @HttpTrigger()
+  trigger() {}
+
+  @Action()
+  async run(ctx: any) {
+    await ctx.compose('Bad', ctx.eval("@int('abc')"));
+    /** @runAfter Bad: Failed */
+    await ctx.compose('After', 1);
+  }
+}
+`, 'utf-8');
+    const snap = await mgr.start({ file: failing, stopOnEntry: false, breakpoints: [{ action: 'After' }] });
+    assert.equal(snap.state, 'paused', 'the breakpoint after the failure is hit');
+
+    const actions = mgr.getScope({ scope: 'actions', depth: 4 }).value as any;
+    assert.equal(actions.Bad.status, 'Failed');
+    assert.equal(actions.Bad.error.name, 'ExpressionError');
+    assert.ok(typeof actions.Bad.error.message === 'string' && actions.Bad.error.message.length > 0, 'the error says why');
+
+    const drilled = mgr.getValue({ scope: 'actions', path: 'Bad.error.message' });
+    assert.equal(drilled.ok, true);
+  });
+
   it('reports the call stack with the root frame', async () => {
     await mgr.start({ file: flowFile });
     const frames = mgr.callStack();

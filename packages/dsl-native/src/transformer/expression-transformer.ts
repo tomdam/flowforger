@@ -782,36 +782,36 @@ function transformElementAccess(node: ElementAccessExpression, ctx: TransformCon
  */
 function collectConcatParts(node: BinaryExpression, ctx: TransformContext): string[] {
   const parts: string[] = [];
-  const left = node.getLeft();
-  const right = node.getRight();
-
-  // Recursively collect from left side if it's also a string concatenation
-  if (left.getKind() === SyntaxKind.BinaryExpression) {
-    const leftBinary = left.asKindOrThrow(SyntaxKind.BinaryExpression);
-    if (leftBinary.getOperatorToken().getKind() === SyntaxKind.PlusToken &&
-        (isLikelyStringExpression(leftBinary.getLeft()) || isLikelyStringExpression(leftBinary.getRight()))) {
-      parts.push(...collectConcatParts(leftBinary, ctx));
+  for (const side of [node.getLeft(), node.getRight()]) {
+    // A side that is itself a string `+` chain (in parentheses or not) is flattened into this
+    // one; anything else (a value, or numbers added before the first string) is one part.
+    const inner = unwrapParentheses(side);
+    if (isStringConcatenation(inner)) {
+      parts.push(...collectConcatParts(inner.asKindOrThrow(SyntaxKind.BinaryExpression), ctx));
     } else {
-      parts.push(transformExpression(left, ctx, false));
+      parts.push(transformExpression(side, ctx, false));
     }
-  } else {
-    parts.push(transformExpression(left, ctx, false));
   }
-
-  // Recursively collect from right side if it's also a string concatenation
-  if (right.getKind() === SyntaxKind.BinaryExpression) {
-    const rightBinary = right.asKindOrThrow(SyntaxKind.BinaryExpression);
-    if (rightBinary.getOperatorToken().getKind() === SyntaxKind.PlusToken &&
-        (isLikelyStringExpression(rightBinary.getLeft()) || isLikelyStringExpression(rightBinary.getRight()))) {
-      parts.push(...collectConcatParts(rightBinary, ctx));
-    } else {
-      parts.push(transformExpression(right, ctx, false));
-    }
-  } else {
-    parts.push(transformExpression(right, ctx, false));
-  }
-
   return parts;
+}
+
+/** The expression inside any number of parentheses. */
+function unwrapParentheses(node: Expression): Expression {
+  let current = node;
+  while (current.getKind() === SyntaxKind.ParenthesizedExpression) {
+    current = current.asKindOrThrow(SyntaxKind.ParenthesizedExpression).getExpression();
+  }
+  return current;
+}
+
+/** A `+` whose result is a string: one side (in parentheses or not) is likely a string. */
+function isStringConcatenation(node: Expression): boolean {
+  if (node.getKind() !== SyntaxKind.BinaryExpression) return false;
+  const binary = node.asKindOrThrow(SyntaxKind.BinaryExpression);
+  return (
+    binary.getOperatorToken().getKind() === SyntaxKind.PlusToken &&
+    (isLikelyStringExpression(binary.getLeft()) || isLikelyStringExpression(binary.getRight()))
+  );
 }
 
 /**
@@ -860,9 +860,12 @@ function transformBinaryExpression(node: BinaryExpression, ctx: TransformContext
   const right = node.getRight();
   const operator = node.getOperatorToken().getKind();
 
-  // Pass isRoot=false to nested expressions so they don't get @ prefix
-  const leftExpr = transformExpression(left, ctx, false);
-  const rightExpr = transformExpression(right, ctx, false);
+  // Pass isRoot=false to nested expressions so they don't get @ prefix. Transformed only by
+  // the operators that use them: `+` on strings, `&&`, `||` and `??` transform their operands
+  // while flattening the chain, and transforming them here too did every sub-chain twice at
+  // each level, which multiplied on long chains (FF-9).
+  const leftExpr = () => transformExpression(left, ctx, false);
+  const rightExpr = () => transformExpression(right, ctx, false);
 
   // Helper to add @ only at root level
   const maybePrefix = (expr: string) => isRoot ? `@${expr}` : expr;
@@ -871,25 +874,25 @@ function transformBinaryExpression(node: BinaryExpression, ctx: TransformContext
     // Equality
     case SyntaxKind.EqualsEqualsToken:
     case SyntaxKind.EqualsEqualsEqualsToken:
-      return maybePrefix(`equals(${leftExpr}, ${rightExpr})`);
+      return maybePrefix(`equals(${leftExpr()}, ${rightExpr()})`);
 
     // Inequality - not(equals(...))
     case SyntaxKind.ExclamationEqualsToken:
     case SyntaxKind.ExclamationEqualsEqualsToken:
-      return maybePrefix(`not(equals(${leftExpr}, ${rightExpr}))`);
+      return maybePrefix(`not(equals(${leftExpr()}, ${rightExpr()}))`);
 
     // Comparison
     case SyntaxKind.GreaterThanToken:
-      return maybePrefix(`greater(${leftExpr}, ${rightExpr})`);
+      return maybePrefix(`greater(${leftExpr()}, ${rightExpr()})`);
 
     case SyntaxKind.LessThanToken:
-      return maybePrefix(`less(${leftExpr}, ${rightExpr})`);
+      return maybePrefix(`less(${leftExpr()}, ${rightExpr()})`);
 
     case SyntaxKind.GreaterThanEqualsToken:
-      return maybePrefix(`greaterOrEquals(${leftExpr}, ${rightExpr})`);
+      return maybePrefix(`greaterOrEquals(${leftExpr()}, ${rightExpr()})`);
 
     case SyntaxKind.LessThanEqualsToken:
-      return maybePrefix(`lessOrEquals(${leftExpr}, ${rightExpr})`);
+      return maybePrefix(`lessOrEquals(${leftExpr()}, ${rightExpr()})`);
 
     // Logical - flatten chained && or || to avoid nested and(and(a,b),c)
     case SyntaxKind.AmpersandAmpersandToken: {
@@ -916,24 +919,24 @@ function transformBinaryExpression(node: BinaryExpression, ctx: TransformContext
         const allParts = collectConcatParts(node, ctx);
         return maybePrefix(`concat(${allParts.join(', ')})`);
       }
-      return maybePrefix(`add(${leftExpr}, ${rightExpr})`);
+      return maybePrefix(`add(${leftExpr()}, ${rightExpr()})`);
     }
 
     case SyntaxKind.MinusToken:
-      return maybePrefix(`sub(${leftExpr}, ${rightExpr})`);
+      return maybePrefix(`sub(${leftExpr()}, ${rightExpr()})`);
 
     case SyntaxKind.AsteriskToken:
-      return maybePrefix(`mul(${leftExpr}, ${rightExpr})`);
+      return maybePrefix(`mul(${leftExpr()}, ${rightExpr()})`);
 
     case SyntaxKind.SlashToken:
-      return maybePrefix(`div(${leftExpr}, ${rightExpr})`);
+      return maybePrefix(`div(${leftExpr()}, ${rightExpr()})`);
 
     case SyntaxKind.PercentToken:
-      return maybePrefix(`mod(${leftExpr}, ${rightExpr})`);
+      return maybePrefix(`mod(${leftExpr()}, ${rightExpr()})`);
 
     default:
       // Fallback for unknown operators
-      return `${leftExpr} ${node.getOperatorToken().getText()} ${rightExpr}`;
+      return `${leftExpr()} ${node.getOperatorToken().getText()} ${rightExpr()}`;
   }
 }
 
@@ -1155,7 +1158,14 @@ export function transformTemplateStringInline(node: Expression, ctx: TransformCo
  * Check if an expression is likely a string type.
  */
 function isLikelyStringExpression(node: Expression): boolean {
+  node = unwrapParentheses(node);
   const kind = node.getKind();
+
+  // `a + b` is a string when either side is, as in JavaScript: so `'a' + 'b' + x`, which is
+  // `('a' + 'b') + x`, concatenates x instead of adding it (FF-9).
+  if (isStringConcatenation(node)) {
+    return true;
+  }
 
   if (
     kind === SyntaxKind.StringLiteral ||

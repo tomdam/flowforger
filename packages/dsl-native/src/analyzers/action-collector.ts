@@ -728,6 +728,35 @@ export function collectAction(
   ctx: TransformContext,
   parentStatement?: Statement
 ): ActionNode | ConnectorActionNode | null {
+  try {
+    return collectActionCall(node, ctx, parentStatement);
+  } catch (err) {
+    if (!(err instanceof MissingArgumentError)) throw err;
+    // The argument helpers only know that an argument is missing; this is where the call and
+    // its position are known (FF-10: it used to be a TypeError naming neither).
+    const sourceFile = node.getSourceFile();
+    const { line, column } = sourceFile.getLineAndColumnAtPos(node.getStart());
+    throw new Error(`${sourceFile.getBaseName()}:${line}:${column} ${node.getText()} is missing an argument.`);
+  }
+}
+
+/**
+ * A required argument of a ctx action call is not there (`ctx.compose('X', )`). Thrown by the
+ * argument helpers and turned into a message with the call's position by `collectAction`.
+ */
+class MissingArgumentError extends Error {}
+
+/** The argument, or a MissingArgumentError when the call left it out. */
+function requiredArg(arg: Expression | undefined): Expression {
+  if (!arg) throw new MissingArgumentError();
+  return arg;
+}
+
+function collectActionCall(
+  node: CallExpression,
+  ctx: TransformContext,
+  parentStatement?: Statement
+): ActionNode | ConnectorActionNode | null {
   const expression = node.getExpression();
 
   // Allow PropertyAccessExpression (dot notation) or ElementAccessExpression (bracket notation)
@@ -1262,7 +1291,8 @@ function collectConnectorWebhookAction(args: Expression[], ctx: TransformContext
 
 // Helper functions
 
-function getStringArg(arg: Expression): string {
+function getStringArg(maybeArg: Expression | undefined): string {
+  const arg = requiredArg(maybeArg);
   if (arg.getKind() === SyntaxKind.StringLiteral) {
     return arg.asKindOrThrow(SyntaxKind.StringLiteral).getLiteralValue();
   }
@@ -1274,14 +1304,16 @@ function getStringArg(arg: Expression): string {
   return text;
 }
 
-function getNumericArg(arg: Expression): number {
+function getNumericArg(maybeArg: Expression | undefined): number {
+  const arg = requiredArg(maybeArg);
   if (arg.getKind() === SyntaxKind.NumericLiteral) {
     return Number(arg.getText());
   }
   return Number(arg.getText());
 }
 
-function getObjectArg(arg: Expression, ctx: TransformContext): Record<string, any> {
+function getObjectArg(maybeArg: Expression | undefined, ctx: TransformContext): Record<string, any> {
+  const arg = requiredArg(maybeArg);
   if (arg.getKind() === SyntaxKind.ObjectLiteralExpression) {
     return parseObjectLiteral(arg.asKindOrThrow(SyntaxKind.ObjectLiteralExpression), ctx);
   }
@@ -1289,7 +1321,8 @@ function getObjectArg(arg: Expression, ctx: TransformContext): Record<string, an
   return { value: transformExpression(arg, ctx) };
 }
 
-function getArrayArg(arg: Expression, ctx: TransformContext): any[] {
+function getArrayArg(maybeArg: Expression | undefined, ctx: TransformContext): any[] {
+  const arg = requiredArg(maybeArg);
   if (arg.getKind() === SyntaxKind.ArrayLiteralExpression) {
     const arr = arg.asKindOrThrow(SyntaxKind.ArrayLiteralExpression);
     return arr.getElements().map(el => transformValue(el, ctx));
@@ -1338,7 +1371,8 @@ function parseObjectLiteral(
   return result;
 }
 
-function transformValue(node: Expression, ctx: TransformContext): any {
+function transformValue(maybeNode: Expression | undefined, ctx: TransformContext): any {
+  const node = requiredArg(maybeNode);
   const kind = node.getKind();
 
   switch (kind) {

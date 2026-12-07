@@ -813,7 +813,11 @@ async function main() {
               if (i.level === 'error') hasErrors = true;
             }
           } catch (e: any) {
-            console.log(`${file} WARNING [IR_TRANSFORM] Could not transform the DSL to IR for the IR-level checks: ${e?.message ?? e}`);
+            // compile, run and push use the same transform, so a flow it fails on cannot be
+            // deployed: an error, not a warning followed by "No issues found" (FF-10).
+            console.log(`${file} ERROR [IR_TRANSFORM] The DSL cannot be compiled: ${e?.message ?? e}`);
+            irIssueCount++;
+            hasErrors = true;
           }
         }
 

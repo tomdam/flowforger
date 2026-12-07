@@ -106,6 +106,9 @@ function isExpression(value: any): boolean {
   if (typeof value !== 'string') return false;
   // Check for @ prefix or @{} template expressions; '@@' is an escaped '@' ("a@@{b}" is the text "a@{b}")
   if (value.startsWith('@@')) return false;
+  // A lone '@' is text: the cloud saves it and the run gives "@" (conformance/save-rules/
+  // expressions.mjs). Read as an expression it was empty and generated `true` (FF-10).
+  if (value === '@') return false;
   return value.startsWith('@') || value.replace(/@@/g, '').includes('@{');
 }
 

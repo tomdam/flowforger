@@ -2,7 +2,8 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { run } from '@flowforger/engine';
 import type { FlowIR } from '@flowforger/ir';
-import { fetchCloudRun, prepareReplay, type ReplayFlowApi } from '../replay-run.js';
+import { cloudRunToPins, toReplayFile } from '@flowforger/cloud-run';
+import { describeReplay, fetchCloudRun, prepareReplay, prepareReplayFromPins, readReplayFile, unpinnedWarnings, ReplayFileError, type ReplayFlowApi } from '../replay-run.js';
 import { createRunGuard } from '../run-mocks.js';
 
 /**
@@ -264,5 +265,169 @@ describe('prepareReplay', () => {
     assert.deepEqual(r.error, { code: 'FFC_TERMINATED', message: 'reproduced' });
     const report = r.trace.find((t) => t.name === 'Catch')!.children!.find((c) => c.name === 'Report')!;
     assert.equal(report.outputs, 'NotFound');
+  });
+});
+
+/**
+ * `flowforger run --replay-file <file>`: the same replay with the run read from a file — the
+ * output of `run-show --json`, or the web app's Pins pane export — so no Flow API is involved.
+ */
+describe('readReplayFile / prepareReplayFromPins', () => {
+  const flow = ir([
+    getItems('Get_items'),
+    { id: 'fe_1', type: 'foreach', name: 'Each', itemsExpression: "@body('Get_items')?['value']", runtimeConfiguration: { concurrency: { repetitions: 1 } }, actions: [getItems('Get_one'), compose('Title', "@body('Get_one')?['Title']")], runAfter: { Get_items: ['Succeeded'] } },
+    { ...getItems('Create_summary'), runAfter: { Each: ['Succeeded'] } },
+  ]);
+
+  async function cloudRun() {
+    const api = fakeApi({
+      run: { status: 'Succeeded', trigger: { name: 'manual', status: 'Succeeded', outputsLink: { uri: 'u:tout' } } },
+      actions: {
+        Get_items: { status: 'Succeeded', code: 'OK', outputsLink: 'u:items' },
+        Each: { status: 'Succeeded', repetitionCount: 2 },
+        Get_one: { status: 'Succeeded', code: 'OK', outputsLink: 'u:one1' },
+        Title: { status: 'Succeeded', code: 'OK', outputsLink: 'u:title1' },
+        Create_summary: { status: 'Succeeded', code: 'Created', outputsLink: 'u:created' },
+      },
+      repetitions: {
+        Get_one: [
+          { indexes: [{ scopeName: 'Each', itemIndex: 0 }], status: 'Succeeded', outputsLink: 'u:one0' },
+          { indexes: [{ scopeName: 'Each', itemIndex: 1 }], status: 'Succeeded', outputsLink: 'u:one1' },
+        ],
+        Title: [
+          { indexes: [{ scopeName: 'Each', itemIndex: 0 }], status: 'Succeeded', outputsLink: 'u:title0' },
+          { indexes: [{ scopeName: 'Each', itemIndex: 1 }], status: 'Succeeded', outputsLink: 'u:title1' },
+        ],
+      },
+      contents: {
+        'u:tout': { headers: { 'Content-Type': 'application/json' }, body: { who: 'cloud' } },
+        'u:items': { statusCode: 200, body: { value: ['a', 'b'] } },
+        'u:one0': { statusCode: 200, body: { Title: 'cloud-a' } },
+        'u:one1': { statusCode: 200, body: { Title: 'cloud-b' } },
+        'u:title0': 'cloud-a',
+        'u:title1': 'cloud-b',
+        'u:created': { statusCode: 201, body: { Id: 99 } },
+      },
+    });
+    return fetchCloudRun(api, 'e', 'f', 'run-42', flow);
+  }
+
+  /** What a file holds after being written and read back. */
+  const viaJson = (value: unknown): unknown => JSON.parse(JSON.stringify(value));
+
+  /** The Pins pane export of the run, as the web app writes it. */
+  async function pinsExport(change?: (pins: ReturnType<typeof cloudRunToPins>['pins']) => void) {
+    const cloud = await cloudRun();
+    const { triggerOutputs, pins } = cloudRunToPins(cloud.trace, flow);
+    change?.(pins);
+    return viaJson(toReplayFile({ runId: cloud.runId, runStatus: cloud.status, triggerOutputs, pins, safeMode: true }, { flowName: 'F', exportedAt: '2026-12-09T10:00:00Z' }));
+  }
+
+  async function replayRun(contents: ReturnType<typeof readReplayFile>, live = new Set<string>()) {
+    const replay = prepareReplayFromPins(contents, { live });
+    const guard = createRunGuard({ live, isMocked: replay.isMocked })!;
+    const result = await run(flow, { input: replay.input, mocks: replay.mocks, onBeforeExecute: guard.hook as any });
+    return { replay, guard, result };
+  }
+
+  it('replays the output of run-show --json exactly like --replay-run, with no connector', async () => {
+    const contents = readReplayFile(viaJson(await cloudRun()), flow);
+    assert.equal(contents.kind, 'run');
+    assert.equal(contents.runId, 'run-42');
+    assert.equal(contents.status, 'Succeeded');
+    assert.deepEqual(contents.unpinned, []);
+    const { replay, result } = await replayRun(contents);
+    assert.deepEqual(replay.input, { headers: { 'Content-Type': 'application/json' }, body: { who: 'cloud' } });
+    assert.deepEqual(replay.warnings, []);
+    assert.equal(result.status, 'Succeeded');
+    assert.equal(result.stopped, undefined);
+    const each = result.trace.find((t) => t.name === 'Each')!;
+    assert.deepEqual(each.iterations!.map((it) => [it.actions[0].mocked, it.actions[1].outputs]), [[true, 'cloud-a'], [true, 'cloud-b']]);
+    assert.match(describeReplay(contents, replay, 'run.json'), /^Replaying cloud run run-42 \(Succeeded\) from run\.json: 4 actions pinned, 2 inside loops, per iteration, 3 distinct names; trigger outputs from the file/);
+  });
+
+  it('replays a Pins pane export: pins per iteration, the trigger outputs as input', async () => {
+    const file = await pinsExport();
+    assert.equal((file as any).version, 1);
+    assert.equal((file as any).flowName, 'F');
+    const contents = readReplayFile(file, flow);
+    assert.equal(contents.kind, 'pins');
+    assert.equal(contents.runId, 'run-42');
+    assert.deepEqual(contents.unpinned, []);
+    const { replay, result } = await replayRun(contents);
+    assert.deepEqual(replay.input, { headers: { 'Content-Type': 'application/json' }, body: { who: 'cloud' } });
+    assert.equal(result.status, 'Succeeded');
+    const each = result.trace.find((t) => t.name === 'Each')!;
+    assert.deepEqual(each.iterations!.map((it) => [it.actions[0].mocked, it.actions[1].outputs]), [[true, 'cloud-a'], [true, 'cloud-b']]);
+    assert.equal(result.trace.find((t) => t.name === 'Create_summary')!.outputs.statusCode, 201);
+  });
+
+  it('takes the export as it was made: an unchecked pin stays unpinned, is warned about, and stops the run unless --live', async () => {
+    const file = await pinsExport((pins) => { for (const p of pins) if (p.name === 'Get_one') p.pinned = false; });
+    const contents = readReplayFile(file, flow);
+    assert.deepEqual(contents.unpinned, [{ name: 'Get_one', count: 2 }]);
+    const warnings = unpinnedWarnings(contents, new Set());
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /'Get_one' .*unpinned when it was exported \(2 iterations\).*--live Get_one/);
+    assert.deepEqual(unpinnedWarnings(contents, new Set(['Get_one'])), [], 'listed as live: that is what the user asked for');
+
+    const { guard, result } = await replayRun(contents);
+    assert.equal(result.stopped, true);
+    assert.equal(result.stoppedBefore?.name, 'Get_one');
+    assert.equal(guard.deniedLive(), 'Get_one');
+  });
+
+  it('replays a local action the export has pinned (a Compose checked in the pane)', async () => {
+    const file = await pinsExport((pins) => {
+      for (const p of pins) if (p.name === 'Title') { p.pinned = true; p.outputs = `pinned-${p.iterationPath[0].itemIndex}`; }
+    });
+    const { result } = await replayRun(readReplayFile(file, flow));
+    const each = result.trace.find((t) => t.name === 'Each')!;
+    assert.deepEqual(each.iterations!.map((it) => [it.actions[1].mocked, it.actions[1].outputs]), [[true, 'pinned-0'], [true, 'pinned-1']]);
+  });
+
+  it('leaves pins whose outputs were never downloaded out of the export', async () => {
+    const file = await pinsExport((pins) => {
+      for (const p of pins) if (p.name === 'Title') { delete p.outputs; p.outputsDeferred = true; }
+    }) as any;
+    assert.deepEqual(file.pins.map((p: any) => p.name), ['Get_items', 'Get_one', 'Get_one', 'Create_summary']);
+    const { result } = await replayRun(readReplayFile(file, flow));
+    assert.equal(result.status, 'Succeeded', 'the Composes recompute');
+  });
+
+  it('classifies against the local flow: a recorded action that is gone is warned about, a new external action stops the run', async () => {
+    const localFlow = ir([getItems('Get_items'), { ...getItems('Get_extra'), runAfter: { Get_items: ['Succeeded'] } }]);
+    const contents = readReplayFile(await pinsExport(), localFlow);
+    const replay = prepareReplayFromPins(contents, { live: new Set() });
+    assert.ok(replay.warnings.some((w) => /--replay-file: 'Create_summary' is in the cloud run but not in this flow/.test(w)));
+    const guard = createRunGuard({ live: new Set(), isMocked: replay.isMocked })!;
+    const r = await run(localFlow, { input: replay.input, mocks: replay.mocks, onBeforeExecute: guard.hook as any });
+    assert.equal(r.stopped, true);
+    assert.equal(r.stoppedBefore?.name, 'Get_extra');
+  });
+
+  it('--live unpins, --mock wins and --in replaces the trigger outputs, as with --replay-run', async () => {
+    const contents = readReplayFile(await pinsExport(), flow);
+    const replay = prepareReplayFromPins(contents, { live: new Set(['Create_summary']), input: { who: 'me' }, mockMap: { Get_one: { statusCode: 200, body: { Title: 'from --mock' } } } });
+    assert.deepEqual(replay.input, { who: 'me' });
+    assert.equal(replay.pins.find((p) => p.name === 'Create_summary')!.pinned, false);
+    const sharepoint = { async invoke() { return { Id: 1 }; } };
+    const guard = createRunGuard({ live: new Set(['Create_summary']), isMocked: replay.isMocked })!;
+    const r = await run(flow, { input: replay.input, connectors: { sharepoint }, mocks: replay.mocks, onBeforeExecute: guard.hook as any });
+    assert.equal(r.status, 'Succeeded');
+    assert.deepEqual(r.trace.find((t) => t.name === 'Each')!.iterations!.map((it) => it.actions[1].outputs), ['from --mock', 'from --mock']);
+    assert.notEqual(r.trace.find((t) => t.name === 'Create_summary')!.mocked, true);
+  });
+
+  it('describes pins that came from no run', () => {
+    const contents = readReplayFile({ version: 1, safeMode: true, pins: [] }, flow);
+    assert.equal(contents.runId, undefined);
+    assert.match(describeReplay(contents, prepareReplayFromPins(contents, { live: new Set() }), 'pins.json'), /^Replaying recorded pins from pins\.json: 0 actions pinned/);
+  });
+
+  it('refuses a file that is neither, saying what it expects', () => {
+    for (const bad of [null, 5, [], {}, { name: 'F', nodes: [] }, { trace: [{ nope: 1 }] }, { version: 1, pins: [{ name: 'X' }] }, { version: 2, pins: [] }]) {
+      assert.throws(() => readReplayFile(bad, flow), (err: unknown) => err instanceof ReplayFileError && /Pins pane/.test(err.message) && /run-show --json/.test(err.message), JSON.stringify(bad));
+    }
   });
 });

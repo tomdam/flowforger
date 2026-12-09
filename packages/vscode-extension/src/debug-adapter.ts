@@ -43,6 +43,15 @@ import type { Node, FlowIR } from '@flowforger/ir';
 import type { BaseConnector } from '@flowforger/engine';
 import { NodeDebugHost, buildConnectors, type ConnectorOptions } from '@flowforger/debug-node';
 import { chooseRestartMode, resolveNodeIdAtLine, isSourceDirty } from './debug-adapter-helpers.js';
+import {
+  hasOwnTriggerPayload,
+  pendingCallLabel,
+  pendingCallMessage,
+  prepareDebugReplay,
+  readReplayJson,
+  resolveReplayFilePath,
+  type DebugReplay,
+} from './debug-replay.js';
 
 const THREAD_ID = 1;
 
@@ -51,6 +60,8 @@ const SCOPE_VARIABLES = 1;
 const SCOPE_ACTIONS = 2;
 const SCOPE_TRIGGER = 3;
 const SCOPE_PARAMETERS = 4;
+/** Only while paused by safe mode: the external call the session is waiting on. */
+const SCOPE_PENDING_CALL = 5;
 
 interface LaunchArgs extends DebugProtocol.LaunchRequestArguments {
   program: string;
@@ -63,6 +74,12 @@ interface LaunchArgs extends DebugProtocol.LaunchRequestArguments {
   dvToken?: string;
   graphToken?: string;
   config?: string;
+  /**
+   * A cloud run downloaded elsewhere (the web app's Pins pane export, or `run-show --json`):
+   * its pins stand in for the actions that call out, its trigger outputs are the payload, and
+   * safe mode pauses before an external action that has no pin.
+   */
+  replayFile?: string;
 }
 
 export class FlowForgerDebugAdapterFactory
@@ -132,6 +149,14 @@ class FlowForgerDebugSession extends VsCodeDebugSession {
   private launchArgs: LaunchArgs | null = null;
   /** The trigger payload the running session was launched with. */
   private triggerPayload: any = {};
+
+  // --- replayFile (a downloaded cloud run) ---
+  /** The replay file's parsed JSON; classified against the flow again after every recompile. */
+  private replayJson: unknown = undefined;
+  /** How the replay file is named in messages. */
+  private replayLabel = '';
+  /** The pins, mock resolver and safe-mode guard for the CURRENT compile (null without a replayFile). */
+  private replay: DebugReplay | null = null;
 
   /**
    * Runners whose TerminatedEvent is suppressed (restart/rewind relaunch),
@@ -226,6 +251,17 @@ class FlowForgerDebugSession extends VsCodeDebugSession {
           this.expandableVars.clear();
           this.nextVarRef = 100;
           this.paused = true;
+          // Safe mode (replayFile): the session waits before an external call that has no
+          // pin. Say what it would send; a resume runs it live, a stop ends the session.
+          const pendingCall = reason === 'guard' ? runner.getPausedCall() : null;
+          if (pendingCall) {
+            this.jumpInFlight = false;
+            this.sendEvent(new OutputEvent(pendingCallMessage(pendingCall) + '\n', 'console'));
+            const stopped = new StoppedEvent('pause', THREAD_ID);
+            (stopped.body as DebugProtocol.StoppedEvent['body']).description = `Paused before ${pendingCallLabel(pendingCall)} (safe mode: no pin)`;
+            this.sendEvent(stopped);
+            return;
+          }
           // An in-place jump re-pauses before the target; report it to the
           // client as 'goto' so the UI reads "jumped", not "stepped".
           const effective = this.jumpInFlight ? 'goto' : reason;
@@ -266,10 +302,14 @@ class FlowForgerDebugSession extends VsCodeDebugSession {
           }
           this.sendEvent(new TerminatedEvent());
         },
-        onNodeExecuted: (node) => {
+        onNodeExecuted: (node, result) => {
           // A dead runner finishing its in-flight node must not pollute the
           // successor's counts or write a bogus boundary into its recording.
           if (this.runner !== runner) return;
+          // A pinned action did not run: its result is the one the replay file recorded.
+          if (result.mocked) {
+            onOutput(`(pinned) ${node.name}${result.status === 'Failed' ? ' — recorded as Failed, replayed as a failure' : ''}`, 'console');
+          }
           // Child-frame nodes are not part of the root run's counts.
           if (runner.getCallStackDepth() > 0) return;
           const hit = (this.executionCounts.get(node.name) ?? 0) + 1;
@@ -281,6 +321,10 @@ class FlowForgerDebugSession extends VsCodeDebugSession {
       {
         shouldPauseBefore: (n) => this.ffController?.shouldPauseBefore(n) ?? false,
         suppressBreakpoints: () => (this.ffController?.active ?? false) && this.ffHasTarget,
+        // replayFile: both read `this.replay` at call time, so a recompile (restart) that
+        // re-classifies the pins applies to the runner created for it.
+        mocks: (n, ctx, inputs) => this.replay?.mocks(n, ctx, inputs),
+        guard: (n, ctx) => this.replay?.guard(n, ctx) ?? 'continue',
       },
     );
     this.runnerAlive = true;
@@ -324,6 +368,32 @@ class FlowForgerDebugSession extends VsCodeDebugSession {
           } catch {
             triggerPayload = {};
           }
+        }
+      }
+
+      // replayFile: a downloaded cloud run. Its pins replace the external calls, and its
+      // trigger outputs are the payload unless the configuration gives one of its own.
+      this.replay = null;
+      this.replayJson = undefined;
+      if (args.replayFile) {
+        const replayPath = resolveReplayFilePath(args.replayFile, this.sourceFile);
+        try {
+          this.replayJson = readReplayJson(replayPath);
+          this.replayLabel = path.basename(replayPath);
+          this.loadReplay(ir);
+        } catch (err: any) {
+          this.replay = null;
+          this.replayJson = undefined;
+          this.sendEvent(new OutputEvent(`${err.message}\n`, 'stderr'));
+          this.sendErrorResponse(response, 1002, `Failed to launch: ${err.message}`);
+          return;
+        }
+        const recorded = this.replay!.contents.triggerOutputs;
+        if (hasOwnTriggerPayload(args.triggerPayload)) {
+          this.sendEvent(new OutputEvent('Trigger payload: from the launch configuration (the replay file\'s trigger outputs are not used).\n', 'console'));
+        } else if (recorded !== undefined) {
+          triggerPayload = recorded;
+          this.sendEvent(new OutputEvent('Trigger payload: the trigger outputs recorded in the replay file.\n', 'console'));
         }
       }
 
@@ -376,6 +446,20 @@ class FlowForgerDebugSession extends VsCodeDebugSession {
     } catch (err: any) {
       this.sendEvent(new OutputEvent(`Compilation error: ${err.message}\n`, 'stderr'));
       this.sendErrorResponse(response, 1001, `Failed to launch: ${err.message}`);
+    }
+  }
+
+  /**
+   * Classify the replay file's pins against `ir` and say what they cover. Called at launch and
+   * after every recompile (restart): an edit may rename, add or remove an action. No-op without
+   * a replayFile. Throws when the file is not a replay file.
+   */
+  private loadReplay(ir: FlowIR): void {
+    if (this.replayJson === undefined) return;
+    this.replay = prepareDebugReplay(this.replayJson, ir, this.replayLabel);
+    this.sendEvent(new OutputEvent(`${this.replay.summary}\n`, 'console'));
+    for (const warning of this.replay.warnings) {
+      this.sendEvent(new OutputEvent(`Warning: replayFile: ${warning}\n`, 'console'));
     }
   }
 
@@ -614,14 +698,15 @@ class FlowForgerDebugSession extends VsCodeDebugSession {
     response: DebugProtocol.ScopesResponse,
     _args: DebugProtocol.ScopesArguments,
   ): void {
-    response.body = {
-      scopes: [
-        new Scope('Variables', SCOPE_VARIABLES, false),
-        new Scope('Action Outputs', SCOPE_ACTIONS, false),
-        new Scope('Trigger Data', SCOPE_TRIGGER, false),
-        new Scope('Parameters', SCOPE_PARAMETERS, false),
-      ],
-    };
+    const scopes = [
+      new Scope('Variables', SCOPE_VARIABLES, false),
+      new Scope('Action Outputs', SCOPE_ACTIONS, false),
+      new Scope('Trigger Data', SCOPE_TRIGGER, false),
+      new Scope('Parameters', SCOPE_PARAMETERS, false),
+    ];
+    // Paused by safe mode: the call the session is waiting on, first so it is seen.
+    if (this.runner?.getPausedCall()) scopes.unshift(new Scope('Pending Call', SCOPE_PENDING_CALL, false));
+    response.body = { scopes };
     this.sendResponse(response);
   }
 
@@ -640,7 +725,14 @@ class FlowForgerDebugSession extends VsCodeDebugSession {
     // getContext() returns the active frame's context (child flow if in one)
     const ctx = this.runner.getContext();
 
-    if (args.variablesReference === SCOPE_VARIABLES) {
+    if (args.variablesReference === SCOPE_PENDING_CALL) {
+      const call = this.runner.getPausedCall();
+      if (call) {
+        variables.push(this.createVariable('action', call.name));
+        if (call.iterationPath.length > 0) variables.push(this.createVariable('iteration', pendingCallLabel(call)));
+        variables.push(this.createVariable('inputs', call.inputs));
+      }
+    } else if (args.variablesReference === SCOPE_VARIABLES) {
       for (const [name, value] of Object.entries(ctx.variables)) {
         variables.push(this.createVariable(name, value));
       }
@@ -963,6 +1055,10 @@ class FlowForgerDebugSession extends VsCodeDebugSession {
         return;
       }
       const source: DebugFlowSource = { key: this.sourceFile, ir, sourceMap, dslCode: sourceContent };
+      // The pins are classified against the flow as it is now (an edit may have renamed,
+      // added or removed an action). The file was accepted at launch, so this cannot fail on
+      // its shape; anything else is reported by the catch below with the session untouched.
+      this.loadReplay(ir);
 
       if (mode === 'clean') {
         this.sendEvent(new OutputEvent('Restarting (clean run)…\n', 'console'));

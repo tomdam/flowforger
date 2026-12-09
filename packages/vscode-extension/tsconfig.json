@@ -16,6 +16,7 @@
   "include": ["src/**/*.ts"],
   "exclude": ["node_modules", "dist"],
   "references": [
-    { "path": "../debug-node" }
+    { "path": "../debug-node" },
+    { "path": "../cloud-run" }
   ]
 }

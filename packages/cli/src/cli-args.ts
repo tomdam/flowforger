@@ -90,7 +90,7 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   'in', 'in-content-type', 'js', 'json', 'list', 'live', 'mock', 'mocks', 'multiline-flatten', 'multiline-preserve', 'name',
   'no-append-to-select', 'no-children', 'no-create', 'no-loop-variable-to-compose',
   'no-parallelism-warnings', 'no-variable-to-compose', 'onedrive-token', 'out', 'param', 'path',
-  'pretty', 'ref', 'repo', 'replay-run', 'report', 'require-active', 'run', 'site', 'skip-action-names-for-kinds',
+  'pretty', 'ref', 'repo', 'replay-file', 'replay-run', 'report', 'require-active', 'run', 'site', 'skip-action-names-for-kinds',
   'skip-default-constructor', 'skip-discovery', 'skip-metadata-fields', 'solution', 'sp-token', 'sp-url',
   'state', 'status', 'stop-before', 'strict-workflows', 'tenant-id', 'token', 'top', 'trigger-name', 'url', 'var', 'vars',
   'verbose', 'whitespace-compact', 'whitespace-spaced', 'word-token', 'workflows-config', 'workflows-dir',

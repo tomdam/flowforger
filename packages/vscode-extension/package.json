@@ -1,6 +1,6 @@
 {
   "name": "flowforger-vscode",
-  "version": "0.6.2",
+  "version": "0.7.0",
   "private": true,
   "description": "Power Automate & Logic Apps flows as TypeScript — IntelliSense, local debugging, and compilation to Logic Apps JSON",
   "keywords": [
@@ -185,6 +185,10 @@
               "config": {
                 "type": "string",
                 "description": "Path to flowforger.config.json (defaults to workspace root)"
+              },
+              "replayFile": {
+                "type": "string",
+                "description": "Replay a downloaded cloud run without signing in: a file exported from the web app's Pins pane (Export), or the output of 'flowforger run-show --json'. Its recorded outputs stand in for the connector, HTTP and child-flow actions, its trigger outputs are the trigger payload unless triggerPayload is set, and the debugger pauses before an external action that has no recorded result. A relative path is read next to the program."
               }
             }
           }
@@ -221,6 +225,7 @@
     "vscode-languageclient": "^9.0.1",
     "@vscode/debugadapter": "^1.68.0",
     "@azure/msal-node": "^7.1.2",
+    "@flowforger/cloud-run": "^0.1.0",
     "@flowforger/debug-core": "^0.1.0",
     "@flowforger/debug-node": "^0.1.0",
     "@flowforger/dsl-language-service": "^0.1.0",

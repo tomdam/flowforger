@@ -19,7 +19,7 @@ import { runDiff } from './diff.js';
 import { formatDiffReport } from './definition-diff.js';
 import { resolveFlowTarget, type FlowTarget } from './flow-target.js';
 import { FlowApiClient, FlowApiError, findEnvironmentForDataverse } from './flow-api.js';
-import { fetchCloudRun, prepareReplay, describeReplay, type Replay, type CloudRun } from './replay-run.js';
+import { fetchCloudRun, prepareReplay, prepareReplayFromPins, readReplayFile, unpinnedWarnings, describeReplay, ReplayFileError, type Replay } from './replay-run.js';
 import { formatPrettyRunResult } from './pretty-trace.js';
 import { parseArgs, requireBooleanFlag, requireStringFlag, findUnknownFlags, ArgError } from './cli-args.js';
 import { resolveRunParameterOverrides } from './env-var-overrides.js';
@@ -325,6 +325,9 @@ Usage:
                                              an unpinned external action stops the run (exit 3) unless listed with --live,
                                              which unpins it. Needs --auth (or --flow-token plus --url/--token); the flow
                                              is resolved like run-show: --id, the @Flow workflowId, then the name)
+                    [--replay-file <run.json>]  (the same replay from a file, with no sign-in: a file exported from the
+                                                 web app's Pins pane ("Export"), or the output of run-show --json.
+                                                 Pins are taken as exported; --live, --mock and --in apply as above)
                     [--vars vars.json] [--var k=v] [--param k=v]
                     [--auth] [--config flowforger.config.json]
                     [--sp-token <sharepoint-token>]
@@ -1081,10 +1084,35 @@ async function main() {
       // --replay-run <runId>: pin every external action to what the cloud recorded for it (per loop
       // iteration, a failure as a failure), take the run's trigger outputs as input, and imply the
       // --live guard: an external action the run has no pin for stops the run unless listed.
+      // --replay-file <file> is the same replay from a file (a Pins pane export, or `run-show
+      // --json`), so it needs no Flow API and no sign-in.
       const replayRunId = args['replay-run'] ? requireStringFlag(args, 'replay-run') : undefined;
+      const replayFile = args['replay-file'] ? requireStringFlag(args, 'replay-file') : undefined;
+      if (replayRunId && replayFile) throw new ArgError('--replay-run and --replay-file cannot be combined: the file already holds a recorded run');
       let replay: Replay | undefined;
-      let cloudRun: CloudRun | undefined;
-      if (replayRunId) {
+      let replayedRun: { runId?: string; status?: string; file?: string } | undefined;
+      if (replayFile) {
+        const replayPath = resolve(replayFile);
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(readFileSync(replayPath, 'utf-8').replace(/^\uFEFF/, ''));
+        } catch (err) {
+          throw new ArgError(`--replay-file: cannot read '${replayFile}': ${err instanceof Error ? err.message : String(err)}`);
+        }
+        let contents;
+        try {
+          contents = readReplayFile(parsed, ir);
+        } catch (err) {
+          if (err instanceof ReplayFileError) throw new ArgError(`--replay-file: '${replayFile}' is ${err.message}`);
+          throw err;
+        }
+        const liveSet = live ?? new Set<string>();
+        replay = prepareReplayFromPins(contents, { live: liveSet, input: args.in ? payload : undefined, mockMap: mocks });
+        for (const w of [...replay.warnings, ...unpinnedWarnings(contents, liveSet)]) console.error(w);
+        console.error(describeReplay(contents, replay, replayFile));
+        payload = replay.input;
+        replayedRun = { ...(contents.runId !== undefined ? { runId: contents.runId } : {}), ...(contents.status !== undefined ? { status: contents.status } : {}), file: replayPath };
+      } else if (replayRunId) {
         const cloud = await connectFlowApi(args, 'run', {
           explicitId: args.id as string | undefined,
           decoratorWorkflowId: ir.workflowId,
@@ -1098,6 +1126,7 @@ async function main() {
           process.exit(2);
         }
         const liveIr = parseLogicAppsToIR(JSON.parse(liveFlow.clientdata), { flowName: liveFlow.name || ir.name, config: loadCwdConfig(args) });
+        let cloudRun;
         try {
           cloudRun = await fetchCloudRun(cloud.flowApi, cloud.environmentId, cloud.flowApiId, replayRunId, liveIr);
         } catch (err) {
@@ -1108,6 +1137,7 @@ async function main() {
         for (const w of replay.warnings) console.error(w);
         console.error(describeReplay(cloudRun, replay));
         payload = replay.input;
+        replayedRun = { runId: cloudRun.runId, status: cloudRun.status };
       }
       const guard = replay
         ? createRunGuard({ stopBefore, live: live ?? new Set(), isMocked: replay.isMocked })
@@ -1126,7 +1156,7 @@ async function main() {
         onBeforeExecute: guard?.hook,
         mocks: replay ? replay.mocks : mocks,
       });
-      if (cloudRun) (result as any).replayedRun = { runId: cloudRun.runId, status: cloudRun.status };
+      if (replayedRun) (result as any).replayedRun = replayedRun;
 
       // Why the run stopped early: the --live guard, or --stop-before.
       const deniedLive = guard?.deniedLive();
@@ -1191,7 +1221,9 @@ async function main() {
         if (result.stopped && result.stoppedBefore) {
           const { name, inputs } = result.stoppedBefore;
           if (deniedLive && replay) {
-            console.log(`\n⏸  Stopped before '${name}' (--replay-run safe mode): it would call out, but the cloud run has no pin for it here and it is not listed as live. Nothing after it ran.`);
+            console.log(replayFile
+              ? `\n⏸  Stopped before '${name}' (--replay-file safe mode): it would call out, but the file has no pin for it here (or the pin was unchecked when it was exported) and it is not listed as live. Nothing after it ran.`
+              : `\n⏸  Stopped before '${name}' (--replay-run safe mode): it would call out, but the cloud run has no pin for it here and it is not listed as live. Nothing after it ran.`);
             console.log(`   Allow it with --live ${name}, or mock it (--mock ${name}=<outputs.json>).`);
           } else if (deniedLive) {
             console.log(`\n⏸  Stopped before '${name}' (--live): it would call out, but it is neither mocked nor listed as live. Nothing after it ran.`);
